@@ -1,0 +1,30 @@
+# 构建产物
+bin/
+obj/
+artifacts/
+.vs/
+.dotnet-home/
+*.user
+*.suo
+
+# 本机离线依赖与包缓存（不进入仓库）
+local-packages/
+.nuget/
+third_party/downloads/
+third_party/aria2-extract/
+
+# 研究抓包、隔离浏览器配置、缓存与临时产物（含 Cookie/令牌/个人数据，绝不入库）
+research/
+.env
+
+# 设计文档仅为本地基线，不进入仓库
+DESIGN.md
+
+# 凭据、抓包、日志、证书私钥与本地配置（绝不入库）
+cookies.txt
+cookies*.json
+*.har
+*.log
+*.pem
+*.key
+settings.json
