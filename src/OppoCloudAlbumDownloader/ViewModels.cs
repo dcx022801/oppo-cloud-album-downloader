@@ -205,6 +205,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private int _mediaFilter;
     private string _busyText = "";
     private string _statusMessage = "就绪";
+    private int _loginRefreshStarted;
 
     public string DownloadRoot { get; }
     public ObservableCollection<SourceOption> Sources { get; } = new();
@@ -272,6 +273,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _index.Load();
         CleanupIncompleteFromIndex();
         var devices = await _api.GetDevicesAsync(_lifetimeCts.Token);
+        // 登录态自动续期：进入主界面后先刷新一次，之后每 3 分钟调用 /ucweb/token/v1/refresh；
+        // 各接口遇到 401/403 时也会在 OppoApiClient 内部再刷新并重试一次。
+        await _api.RefreshLoginAsync(_lifetimeCts.Token, force: true);
+        if (Interlocked.Exchange(ref _loginRefreshStarted, 1) == 0) _ = LoginRefreshLoopAsync();
         Sources.Clear();
         foreach (var device in devices)
         {
@@ -294,6 +299,24 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             {
                 Logger.Info("加载相册目录失败：" + ex.GetType().Name);
             }
+        }
+    }
+
+    private async Task LoginRefreshLoopAsync()
+    {
+        var ct = _lifetimeCts.Token;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromMinutes(3), ct);
+                await _api.RefreshLoginAsync(ct);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Logger.Info("登录态自动刷新循环异常：" + ex.GetType().Name);
         }
     }
 

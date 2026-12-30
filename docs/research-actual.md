@@ -60,6 +60,7 @@
 
 ## 5. 其他观察
 
+- **登录态刷新接口（抓包实测）**：`POST https://ck-rest-cn.oppo.com/ucweb/token/v1/refresh`，明文 JSON（`Content-Type: application/json;charset=UTF-8`），请求体 `{timestamp, nonce, ctoken, TOKENKEY}`，成功响应 `{"code":200,"errmsg":"SUCCESS","data":{}}`。登录后页面在约 20 秒及约 70 秒时调用过它；应用据此实现自动续期：进入主界面后刷新一次、运行期间每 3 分钟刷新一次；任一接口 401/403 时先调用刷新并重试一次，刷新失败才提示重新登录。（响应 `Set-Cookie` 是否下发未在抓包中观察到，客户端已在刷新响应携带 `Set-Cookie` 时更新内存 Cookie。）
 - `sign`/`getRoute` 返回的临时签名与路由会被前端写入 sessionStorage；TTL 尚未精确验证（代码有 15 分钟量级的线索），应用按“失效则刷新并重试”处理。
 - 对 `ck-rest-cn.oppo.com` 的新连接偶发 TCP 超时（WinError 10060），重试 1–3 次即可成功；aria2/HTTP 客户端需配置递增间隔重试。
 - `/ucweb/basic/v1/config` 用新 V2 信封按 `{uniqueId,timestamp}` 调用返回 HTTP 400；该接口与下载核心无关，本次未继续追查。前端另有 `ucweb/token/v1/status`、`ucweb/token/v1/refresh` 保活请求，未纳入客户端必需接口。

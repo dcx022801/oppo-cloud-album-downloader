@@ -28,11 +28,14 @@ public sealed class OppoApiClient : IDisposable
     private readonly OppoSession _session;
     private readonly HttpClient _http;
     private readonly SemaphoreSlim _authGate = new(1, 1);
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private string _token = "";
     private string _uploadToken = "";
     private string _bucket = "";
     private string _mediaHost = "";
     private DateTime _tokenFetchedAt = DateTime.MinValue;
+    private DateTime _lastLoginRefreshUtc = DateTime.MinValue;
+    private DateTime _lastRefreshFailureUtc = DateTime.MinValue;
 
     public bool PlayVideo { get; private set; }
     public OppoSession Session => _session;
@@ -160,6 +163,107 @@ public sealed class OppoApiClient : IDisposable
     /// <summary>登录态变化后清空缓存的临时签名/路由，下次调用重新获取。</summary>
     public void ClearAuth() => InvalidateAuth();
 
+    /// <summary>
+    /// 调用站点登录态刷新接口（POST /ucweb/token/v1/refresh）续期当前会话。
+    /// 成功时若响应携带 Set-Cookie 则更新内存中的 Cookie；不抛出认证异常，失败返回 false。
+    /// </summary>
+    public async Task<bool> RefreshLoginAsync(CancellationToken ct = default, bool force = false)
+    {
+        await _refreshGate.WaitAsync(ct);
+        try
+        {
+            if (!force && DateTime.UtcNow - _lastLoginRefreshUtc < TimeSpan.FromSeconds(90)) return true;
+            if (!force && DateTime.UtcNow - _lastRefreshFailureUtc < TimeSpan.FromSeconds(20)) return false;
+            var tok = _session.GetCookie("TOKENKEY");
+            if (string.IsNullOrEmpty(tok))
+            {
+                _lastRefreshFailureUtc = DateTime.UtcNow;
+                return false;
+            }
+            var body = JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                ["nonce"] = Random.Shared.Next(0, 1000000),
+                ["ctoken"] = OppoEnvelope.ComputeCToken(tok),
+                ["TOKENKEY"] = tok,
+            }, OppoEnvelope.RequestJsonOptions);
+            using var resp = await SendRetryAsync(() =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, BaseUrl + "/ucweb/token/v1/refresh");
+                AddCommonHeaders(req, "ck-rest-cn.oppo.com");
+                var content = new StringContent(body, Encoding.UTF8);
+                content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+                req.Content = content;
+                return req;
+            }, ct, maxAttempts: 2);
+            if (!resp.IsSuccessStatusCode)
+            {
+                _lastRefreshFailureUtc = DateTime.UtcNow;
+                return false;
+            }
+            var text = await resp.Content.ReadAsStringAsync(ct);
+            int code = 0;
+            try
+            {
+                using var doc = JsonDocument.Parse(text);
+                if (doc.RootElement.TryGetProperty("code", out var el) && el.ValueKind == JsonValueKind.Number)
+                    code = el.GetInt32();
+            }
+            catch { }
+            if (code != 200)
+            {
+                _lastRefreshFailureUtc = DateTime.UtcNow;
+                return false;
+            }
+            if (resp.Headers.TryGetValues("Set-Cookie", out var setCookies))
+            {
+                foreach (var sc in setCookies) ApplySetCookie(sc);
+            }
+            _lastLoginRefreshUtc = DateTime.UtcNow;
+            _lastRefreshFailureUtc = DateTime.MinValue;
+            Logger.Info("登录态自动刷新成功");
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _lastRefreshFailureUtc = DateTime.UtcNow;
+            Logger.Info("登录态自动刷新失败：" + ex.GetType().Name);
+            return false;
+        }
+        finally
+        {
+            _refreshGate.Release();
+        }
+    }
+
+    private void ApplySetCookie(string setCookie)
+    {
+        try
+        {
+            var parts = setCookie.Split(';');
+            var first = parts[0];
+            int eq = first.IndexOf('=');
+            if (eq <= 0) return;
+            string name = first[..eq].Trim();
+            string value = first[(eq + 1)..].Trim();
+            string? domain = null, path = null;
+            foreach (var attr in parts.Skip(1))
+            {
+                var kv = attr.Trim().Split('=', 2);
+                if (kv.Length < 2) continue;
+                var key = kv[0].Trim().ToLowerInvariant();
+                if (key == "domain") domain = kv[1].Trim();
+                else if (key == "path") path = kv[1].Trim();
+            }
+            _session.UpsertCookie(name, value, domain, path);
+        }
+        catch { }
+    }
+
     private async Task EnsureAuthAsync(bool force, CancellationToken ct)
     {
         if (!force && !string.IsNullOrEmpty(_token) && !string.IsNullOrEmpty(_bucket) &&
@@ -170,22 +274,43 @@ public sealed class OppoApiClient : IDisposable
             if (!force && !string.IsNullOrEmpty(_token) && !string.IsNullOrEmpty(_bucket) &&
                 DateTime.UtcNow - _tokenFetchedAt < TimeSpan.FromMinutes(8)) return;
 
-            var sign = await PostFormAsync<SignResponse>("/albumpc/v1/sign", null, ct);
-            if (sign.ErrorCode != 0 || string.IsNullOrEmpty(sign.Token))
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                if (sign.ErrorCode is 401 or 403) throw new ApiException("登录状态已失效，请重新登录。", sign.ErrorCode);
-                throw new ApiException($"获取临时签名失败（{sign.ErrorCode}）。", sign.ErrorCode);
-            }
-            var route = await PostFormAsync<RouteResponse>("/albumpc/v1/getRoute", null, ct);
-            if (route.ErrorCode != 0 || route.Route == null || route.Route.Address.Count == 0 || string.IsNullOrEmpty(route.Route.Bucket))
-                throw new ApiException($"获取临时路由失败（{route.ErrorCode}）。", route.ErrorCode);
+                try
+                {
+                    var sign = await PostFormAsync<SignResponse>("/albumpc/v1/sign", null, ct);
+                    if (sign.ErrorCode is 401 or 403)
+                    {
+                        if (attempt == 0 && await RefreshLoginAsync(ct, force: true)) continue;
+                        throw new ApiException("登录状态已失效，请重新登录。", sign.ErrorCode);
+                    }
+                    if (sign.ErrorCode != 0 || string.IsNullOrEmpty(sign.Token))
+                        throw new ApiException($"获取临时签名失败（{sign.ErrorCode}）。", sign.ErrorCode);
 
-            _token = sign.Token;
-            _uploadToken = sign.UploadToken;
-            _bucket = route.Route.Bucket;
-            _mediaHost = route.Route.Address[0].TrimEnd('/');
-            PlayVideo = route.PlayVideo;
-            _tokenFetchedAt = DateTime.UtcNow;
+                    var route = await PostFormAsync<RouteResponse>("/albumpc/v1/getRoute", null, ct);
+                    if (route.ErrorCode is 401 or 403)
+                    {
+                        if (attempt == 0 && await RefreshLoginAsync(ct, force: true)) continue;
+                        throw new ApiException("登录状态已失效，请重新登录。", route.ErrorCode);
+                    }
+                    if (route.ErrorCode != 0 || route.Route == null || route.Route.Address.Count == 0 || string.IsNullOrEmpty(route.Route.Bucket))
+                        throw new ApiException($"获取临时路由失败（{route.ErrorCode}）。", route.ErrorCode);
+
+                    _token = sign.Token;
+                    _uploadToken = sign.UploadToken;
+                    _bucket = route.Route.Bucket;
+                    _mediaHost = route.Route.Address[0].TrimEnd('/');
+                    PlayVideo = route.PlayVideo;
+                    _tokenFetchedAt = DateTime.UtcNow;
+                    return;
+                }
+                catch (ApiException ex) when (ex.Code is 401 or 403 && attempt == 0)
+                {
+                    if (await RefreshLoginAsync(ct, force: true)) continue;
+                    throw;
+                }
+            }
+            throw new ApiException("登录状态已失效，请重新登录。", 401);
         }
         finally
         {
@@ -240,6 +365,7 @@ public sealed class OppoApiClient : IDisposable
                 {
                     if (authAttempt == 0)
                     {
+                        await RefreshLoginAsync(ct, force: true);
                         InvalidateAuth();
                         continue;
                     }
@@ -263,6 +389,7 @@ public sealed class OppoApiClient : IDisposable
             {
                 if (authAttempt == 0)
                 {
+                    await RefreshLoginAsync(ct, force: true);
                     InvalidateAuth();
                     continue;
                 }
@@ -355,7 +482,11 @@ public sealed class OppoApiClient : IDisposable
                 }
                 if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
-                    if (attempt == 0) InvalidateAuth();
+                    if (attempt == 0)
+                    {
+                        await RefreshLoginAsync(ct, force: true);
+                        InvalidateAuth();
+                    }
                     break;
                 }
                 if (!resp.IsSuccessStatusCode) throw new ApiException($"加载缩略图失败（HTTP {(int)resp.StatusCode}）。");
@@ -386,7 +517,11 @@ public sealed class OppoApiClient : IDisposable
             }
             if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden || (int)resp.StatusCode == 222)
             {
-                if (attempt == 0) InvalidateAuth();
+                if (attempt == 0)
+                {
+                    await RefreshLoginAsync(ct, force: true);
+                    InvalidateAuth();
+                }
                 continue;
             }
             if (!resp.IsSuccessStatusCode) throw new ApiException($"获取下载地址失败（HTTP {(int)resp.StatusCode}）。");
@@ -399,5 +534,6 @@ public sealed class OppoApiClient : IDisposable
     {
         _http.Dispose();
         _authGate.Dispose();
+        _refreshGate.Dispose();
     }
 }

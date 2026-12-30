@@ -42,13 +42,14 @@
 - 不带大图预览、视频在线播放、上传/删除/移动/分享/编辑、自动更新或遥测。缩略图固定按 `w=250&h=250` 请求并缓存。
 - 仅支持 `cloud.oppo.com` 国内站（默认 API 基址 `https://ck-rest-cn.oppo.com`）。
 - 登录会话 Cookie 为会话级（`expires=-1`），程序不把 Cookie 另行缓存到磁盘；关闭程序后会话不保留，下次启动会重新打开官方登录窗口。全新 WebView2 配置/新设备通常需要完成一次手机验证码二次验证（页面提示“部分功能需验证身份后使用”时按提示验证）。
+- **运行期间自动刷新登录态**：进入主界面后立即、并在运行期间每 3 分钟调用 `POST /ucweb/token/v1/refresh` 续期当前会话（若响应带 `Set-Cookie` 会更新内存中的 Cookie）；任一接口返回 401/403 时会先自动刷新登录态并重试一次，只有刷新也失败才提示重新登录。关闭程序后会话仍不保留，下次启动需要重新登录。
 - 界面实测（2026-12-30）：登录（含手机验证码二次验证）→ 手动确认 → 主界面加载 12 张缩略图 → 勾选 1 项（预计 3.67 MB）→ aria2 下载完成，落盘文件 3,845,021 字节，与云端 `fileSize` 一致。
 
 ## 实现概要
 
 - 技术：C# / .NET 10、WPF、Microsoft.Web.WebView2、内置 aria2c 1.37.0（JSON-RPC，仅绑定 `127.0.0.1`，每次启动随机 `rpc-secret`）。
 - 加密协议：复现前端 V2 数字信封（2048 位 RSA PKCS#1 v1.5 + AES-CTR 无填充 + `ctoken`/`TOKENKEY`/`nonce`/`requestId`，请求头 `OCLOUD-DIGITAL-ENVELOPE: V2`、`OCLOUD-AUTH-TERMINAL: web`）。实现位于 `src/OppoCloudAlbumDownloader.Core/OppoEnvelope.cs`，不包含任何账号或令牌。
-- 下载：应用先用 `GET /albumpc/v4/download_file` 解析 302 的自包含签名媒体地址，再把该地址交给 aria2；最终地址无需 Cookie。`sign`/`getRoute` 有缓存并在 401/403/222 时刷新重试；登录 Cookie 失效时提示重新登录。
+- 下载：应用先用 `GET /albumpc/v4/download_file` 解析 302 的自包含签名媒体地址，再把该地址交给 aria2；最终地址无需 Cookie。`sign`/`getRoute` 有缓存并在 401/403/222 时刷新重试；登录态通过 `POST /ucweb/token/v1/refresh` 自动续期（进入主界面后一次 + 每 3 分钟一次；接口返回 401/403 时立即刷新并重试一次），只有刷新失败才提示重新登录。
 - 目录结构：
   - `src/OppoCloudAlbumDownloader.Core`：模型、加密、只读 API 客户端、路径/设置/索引、aria2 客户端
   - `src/OppoCloudAlbumDownloader`：WPF 界面（启动目录确认、登录窗口、主面板/任务面板、设置）

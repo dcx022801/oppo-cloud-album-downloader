@@ -12,6 +12,7 @@
 - 按 `下载目录\拍摄年份\拍摄年份-月份\原文件名` 归档；非法文件名清洗、Windows 保留名规避；已存在完整同名文件跳过，重名不覆盖（`名称 (1).扩展名`）。
 - 启动下载目录确认窗（Known Folder 解析系统真实“下载”文件夹；留空使用其下 `oppo`；支持“不再提示”；取消即退出）；设置页可重新开启询问、更改目录、调整并发/重试。
 - **开源与第三方声明**：主界面右上角新增「声明」窗口，明确声明本软件为 GPL-2.0-or-later 开源软件（源代码仓库：<https://github.com/dcx022801/oppo-cloud-album-downloader>），并使用内置 **aria2 1.37.0**（GPLv2-or-later，源码：<https://github.com/aria2/aria2>，含许可证与 SHA-256）；主界面底部常驻显示 `GPL-2.0-or-later · 使用 aria2 1.37.0 · 源码：github.com/dcx022801/oppo-cloud-album-downloader`。README 顶部新增“开源与第三方声明”章节。
+- **登录态自动续期**：进入主界面后立即、并在运行期间每 3 分钟调用 `POST /ucweb/token/v1/refresh` 延长会话；任一接口返回 401/403/222 时先自动刷新登录态并重试一次，只有刷新也失败才提示重新登录（不再仅因登录态到期就直接报“登录状态已失效”）。
 - 只读：仅调用登录、设备/相册列表、缩略图、临时签名/路由与单文件原件下载读取接口；不上传、删除、移动、分享或编辑云端数据。无遥测、无自动更新、无大图/视频在线预览。
 
 ## 实测与已知限制
@@ -37,7 +38,7 @@
 - `LICENSE`（GPL-2.0）、`THIRD-PARTY-NOTICES.md`、`README.md`、`docs\research-actual.md`
 - `licenses\WebView2-LICENSE.txt`、`licenses\WebView2-NOTICE.txt`
 
-- ZIP SHA-256：`3f728bd6c087979da5ffeb28f7214cb9d8fd2a71653a6f98f89449e0ff8699a5`
+- ZIP SHA-256：`b04fba5a4495d67a01c641d2e4ee8526fa3e18c7475992aa9b1a779a40145c7e`
 - 校验文件：`SHA256SUMS.txt`
 
 ## 系统要求

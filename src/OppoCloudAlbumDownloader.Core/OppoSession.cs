@@ -60,6 +60,27 @@ public sealed class OppoSession
         }
     }
 
+    /// <summary>更新登录态刷新接口返回的 Set-Cookie（同名同域替换，否则追加）。</summary>
+    public void UpsertCookie(string name, string value, string? domain, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return;
+        lock (_gate)
+        {
+            var existing = _cookies.FirstOrDefault(c => c.Name == name &&
+                (string.IsNullOrWhiteSpace(domain) ||
+                 string.Equals((c.Domain ?? "").TrimStart('.'), domain!.TrimStart('.'), StringComparison.OrdinalIgnoreCase)));
+            if (existing != null)
+            {
+                existing.Value = value;
+                if (!string.IsNullOrWhiteSpace(path)) existing.Path = path!;
+                return;
+            }
+            // 没有现成同名 Cookie 时保留服务端下发的域；缺省域按站点根域处理。
+            var dom = string.IsNullOrWhiteSpace(domain) ? "ck-rest-cn.oppo.com" : domain!;
+            _cookies.Add(new SessionCookie { Name = name, Value = value, Domain = dom, Path = string.IsNullOrWhiteSpace(path) ? "/" : path! });
+        }
+    }
+
     public bool HasValidLogin =>
         GetCookie("HASLOGIN") == "YES" && !string.IsNullOrEmpty(GetCookie("TOKENKEY"));
 }
