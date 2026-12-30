@@ -19,6 +19,15 @@ public enum DownloadState
     Failed,
 }
 
+/// <summary>下载任务面板的四类标签。未完成 = 所有尚未完成的任务（包含下载中与失败）。</summary>
+public enum TaskFilter
+{
+    Completed,
+    Unfinished,
+    Downloading,
+    Failed,
+}
+
 public sealed class AlbumItemViewModel : INotifyPropertyChanged
 {
     public AlbumItem Model { get; }
@@ -208,6 +217,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
     public ObservableCollection<DayRowViewModel> Rows { get; } = new();
     public ObservableCollection<DownloadTaskViewModel> Tasks { get; } = new();
+    /// <summary>下载任务面板当前标签下可见的任务（保持 Tasks 的顺序：已完成自动排在最后）。</summary>
+    public ObservableCollection<DownloadTaskViewModel> VisibleTasks { get; } = new();
+    private TaskFilter _taskFilter = TaskFilter.Unfinished;
+    public TaskFilter CurrentTaskFilter => _taskFilter;
     public IReadOnlyList<AlbumItemViewModel> DisplayOrder => _displayOrder;
     public SourceOption? CurrentSource => _currentSource;
     public int CurrentSourceCount => _currentSourceItems.Count;
@@ -622,6 +635,58 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         await _aria2.StartAsync(exe, DownloadRoot, _settings.Settings.MaxConcurrentDownloads, _lifetimeCts.Token);
     }
 
+    // ---------------- 任务面板标签与自动排序 ----------------
+
+    public void SetTaskFilter(TaskFilter filter)
+    {
+        _taskFilter = filter;
+        RefreshVisibleTasks();
+        OnPropertyChanged(nameof(CurrentTaskFilter));
+    }
+
+    private bool MatchesTaskFilter(DownloadTaskViewModel task)
+    {
+        return _taskFilter switch
+        {
+            TaskFilter.Completed => task.State == DownloadState.Completed,
+            TaskFilter.Unfinished => task.State != DownloadState.Completed,
+            TaskFilter.Downloading => task.State is DownloadState.Downloading or DownloadState.Paused,
+            TaskFilter.Failed => task.State == DownloadState.Failed,
+            _ => true,
+        };
+    }
+
+    /// <summary>增量同步可见任务，避免进度轮询时清空重建列表导致闪烁。</summary>
+    private void RefreshVisibleTasks()
+    {
+        var desired = Tasks.Where(MatchesTaskFilter).ToList();
+        for (int i = VisibleTasks.Count - 1; i >= 0; i--)
+        {
+            if (!desired.Contains(VisibleTasks[i])) VisibleTasks.RemoveAt(i);
+        }
+        for (int i = 0; i < desired.Count; i++)
+        {
+            var task = desired[i];
+            if (i < VisibleTasks.Count && ReferenceEquals(VisibleTasks[i], task)) continue;
+            int old = VisibleTasks.IndexOf(task);
+            if (old >= 0) VisibleTasks.Move(old, i);
+            else VisibleTasks.Insert(i, task);
+        }
+    }
+
+    /// <summary>已完成任务自动移到任务列表最后。</summary>
+    private void MoveTaskToEnd(DownloadTaskViewModel task)
+    {
+        int idx = Tasks.IndexOf(task);
+        if (idx >= 0 && idx != Tasks.Count - 1) Tasks.Move(idx, Tasks.Count - 1);
+    }
+
+    private void NotifyStateChanged()
+    {
+        RefreshVisibleTasks();
+        StateChanged?.Invoke();
+    }
+
     public async Task ApplySettingsAsync()
     {
         try { if (_aria2.IsRunning) await _aria2.ChangeMaxConcurrentAsync(_settings.Settings.MaxConcurrentDownloads); }
@@ -650,7 +715,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             _queue.Enqueue(task);
         }
         StatusMessage = $"已加入下载队列：{selected.Count} 项";
-        StateChanged?.Invoke();
+        NotifyStateChanged();
         Pump();
     }
 
@@ -671,7 +736,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             _running.Add(task);
             _ = RunTaskAsync(task);
         }
-        StateChanged?.Invoke();
+        NotifyStateChanged();
     }
 
     private async Task RunTaskAsync(DownloadTaskViewModel task)
@@ -707,7 +772,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                     task.ErrorMessage = null;
                     task.NotifyAll();
                     item.Notify();
-                    StateChanged?.Invoke();
+                    NotifyStateChanged();
 
                     var url = await _api.ResolveDownloadUrlAsync(model, task.ModeType, task.DeviceId, ct);
                     task.Gid = await _aria2.AddUriAsync(url, task.OutFileName, task.Dir, ct);
@@ -750,7 +815,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                         }
                         task.NotifyAll();
                         item.Notify();
-                        StateChanged?.Invoke();
+                        NotifyStateChanged();
                     }
                 }
                 catch (OperationCanceledException) { throw; }
@@ -772,7 +837,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             item.Progress = 0;
             item.ErrorMessage = null;
             item.Notify();
-            StateChanged?.Invoke();
+            NotifyStateChanged();
         }
         catch (Exception ex)
         {
@@ -816,6 +881,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         task.Speed = 0;
         task.ErrorMessage = null;
         task.FinalPath = path;
+        MoveTaskToEnd(task);
         task.NotifyAll();
         var item = task.Item;
         item.State = DownloadState.Completed;
@@ -832,7 +898,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             Status = "Completed",
             Error = null,
         });
-        StateChanged?.Invoke();
+        NotifyStateChanged();
     }
 
     private void Fail(DownloadTaskViewModel task, string message)
@@ -858,7 +924,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 Error = message,
             });
         }
-        StateChanged?.Invoke();
+        NotifyStateChanged();
     }
 
     public async Task PauseTaskAsync(DownloadTaskViewModel task)
@@ -885,7 +951,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             task.Item.Progress = 0;
             task.Item.ErrorMessage = null;
             task.Item.Notify();
-            StateChanged?.Invoke();
+            NotifyStateChanged();
         }
     }
 
@@ -905,7 +971,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         task.Item.Notify();
         task.NotifyAll();
         _queue.Enqueue(task);
-        StateChanged?.Invoke();
+        NotifyStateChanged();
         Pump();
         await Task.CompletedTask;
     }
@@ -916,7 +982,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         try { _lifetimeCts.Cancel(); } catch { }
         await _aria2.ShutdownAsync();
         try { _api.Dispose(); } catch { }
-        StateChanged?.Invoke();
+        NotifyStateChanged();
     }
 
     public async ValueTask DisposeAsync()

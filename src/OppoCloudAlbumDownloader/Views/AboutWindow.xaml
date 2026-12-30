@@ -1,0 +1,53 @@
+<Window x:Class="OppoCloudAlbumDownloader.Views.AboutWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="开源声明 / 关于" Width="740" SizeToContent="Height" WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize" ShowInTaskbar="False" Background="#FFFFFF">
+    <StackPanel Margin="22">
+        <TextBlock Text="OPPO 云相册下载器 1.0.0" FontSize="18" FontWeight="SemiBold" Foreground="#111827"/>
+        <TextBlock Text="自由软件 · GPL-2.0-or-later · 源代码公开" Foreground="#1677FF" Margin="0,6,0,14"/>
+
+        <Border Background="#F8FAFC" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,10">
+            <StackPanel>
+                <TextBlock Text="本软件的开源仓库" FontWeight="SemiBold"/>
+                <TextBlock Margin="0,6,0,0" TextWrapping="Wrap">
+                    <Run Text="源代码、问题反馈与更新发布："/>
+                    <Hyperlink NavigateUri="https://github.com/dcx022801/oppo-cloud-album-downloader" RequestNavigate="Hyperlink_RequestNavigate">https://github.com/dcx022801/oppo-cloud-album-downloader</Hyperlink>
+                </TextBlock>
+                <TextBlock Text="本程序是自由软件，依据自由软件基金会发布的 GNU General Public License 第 2 版或（任选）更高版本发布；许可证全文见随包 LICENSE 文件。" TextWrapping="Wrap" Foreground="#6B7280" FontSize="12" Margin="0,6,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <Border Background="#F8FAFC" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,10">
+            <StackPanel>
+                <TextBlock Text="下载引擎：使用内置 aria2 1.37.0（独立子进程）" FontWeight="SemiBold"/>
+                <TextBlock Margin="0,6,0,0" TextWrapping="Wrap">
+                    <Run Text="本程序调用官方 aria2c.exe（Windows x64，1.37.0）作为独立子进程完成原件下载。aria2 按 GPLv2-or-later 发布，其源代码："/>
+                    <Hyperlink NavigateUri="https://github.com/aria2/aria2" RequestNavigate="Hyperlink_RequestNavigate">https://github.com/aria2/aria2</Hyperlink>
+                </TextBlock>
+                <TextBlock Text="官方发布包：https://github.com/aria2/aria2/releases/tag/release-1.37.0（aria2-1.37.0-win-64bit-build1.zip）" TextWrapping="Wrap" Foreground="#6B7280" FontSize="11" Margin="0,6,0,0"/>
+                <TextBlock Text="发布包 SHA-256：67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288" TextWrapping="Wrap" Foreground="#6B7280" FontSize="11" Margin="0,4,0,0"/>
+                <TextBlock Text="内置 aria2c.exe SHA-256：be2099c214f63a3cb4954b09a0becd6e2e34660b886d4c898d260febfe9d70c2" TextWrapping="Wrap" Foreground="#6B7280" FontSize="11" Margin="0,4,0,0"/>
+                <TextBlock Text="aria2 的许可证与版权声明随包提供：aria2\COPYING、aria2\LICENSE.OpenSSL、third_party\aria2。" TextWrapping="Wrap" Foreground="#6B7280" FontSize="11" Margin="0,4,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <Border Background="#F8FAFC" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="6" Padding="12">
+            <StackPanel>
+                <TextBlock Text="其他第三方组件" FontWeight="SemiBold"/>
+                <TextBlock Text="Microsoft.Web.WebView2 SDK 1.0.4443.33：许可证与声明见随包 licenses\WebView2-LICENSE.txt 与 licenses\WebView2-NOTICE.txt。.NET 10 运行时按 MIT 许可证。" TextWrapping="Wrap" Foreground="#6B7280" FontSize="12" Margin="0,6,0,0"/>
+                <TextBlock Text="完整第三方声明见随包 THIRD-PARTY-NOTICES.md 与 docs\research-actual.md。" TextWrapping="Wrap" Foreground="#6B7280" FontSize="12" Margin="0,4,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <TextBlock Margin="0,12,0,0" TextWrapping="Wrap" Foreground="#374151" FontSize="12"
+                   Text="本程序按“现状”提供，不附带任何担保，包括适销性或特定用途适用性的默示担保。本程序仅用于下载你本人 OPPO 云相册的原件，与 OPPO 官方无关；OPPO 云相册及 aria2 的名称与版权归各自权利人所有。"/>
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button Content="打开开源仓库" Width="112" Height="30" Margin="0,0,8,0" Click="OpenRepo_Click"/>
+            <Button Content="打开 aria2 源码" Width="128" Height="30" Margin="0,0,8,0" Click="OpenAria2_Click"/>
+            <Button Content="打开许可证文件" Width="120" Height="30" Margin="0,0,8,0" Click="OpenLicense_Click"/>
+            <Button Content="关闭" Width="72" Height="30" IsCancel="True" Click="Close_Click"/>
+        </StackPanel>
+    </StackPanel>
+</Window>

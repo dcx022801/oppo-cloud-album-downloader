@@ -7,6 +7,15 @@
 - 不保存密码、验证码或 Cookie 到仓库/日志；`sign`、`TOKENKEY`、`rpc-secret` 不写入普通日志、错误提示或文档。
 - 许可证：GPL-2.0-or-later；第三方组件见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
+## 开源与第三方声明（重要）
+
+- **本软件是自由软件，源代码公开**：按 **GPL-2.0-or-later** 发布，源代码仓库：<https://github.com/dcx022801/oppo-cloud-album-downloader>。可自由使用、研究、修改和再分发；本程序按“现状”提供，不附带任何担保，详见 [LICENSE](LICENSE)。
+- **本软件使用 aria2 下载原件**：内置官方 **aria2 1.37.0**（Windows x64，独立子进程 `aria2\aria2c.exe`）完成下载。aria2 按 **GPLv2-or-later** 发布，源码：<https://github.com/aria2/aria2>，官方发布页：<https://github.com/aria2/aria2/releases/tag/release-1.37.0>。随包提供 `aria2\COPYING`、`aria2\LICENSE.OpenSSL` 与 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+  - 官方发布包 `aria2-1.37.0-win-64bit-build1.zip` SHA-256：`67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288`
+  - 内置 `aria2c.exe` SHA-256：`be2099c214f63a3cb4954b09a0becd6e2e34660b886d4c898d260febfe9d70c2`
+- **其他第三方组件**：Microsoft.Web.WebView2 SDK 1.0.4443.33（许可证与声明见 `licenses\WebView2-LICENSE.txt`、`licenses\WebView2-NOTICE.txt`）；.NET 10 运行时按 MIT 许可证。
+- 程序主界面右上角有 **「声明」** 按钮，可随时查看以上声明，并打开本软件开源仓库、aria2 源码和许可证文件；主界面底部也常驻显示开源许可、aria2 使用与源码地址。
+
 ## 系统要求
 
 - Windows 10 / 11 x64
@@ -19,7 +28,7 @@
 2. 启动时确认下载目录（留空 = 系统「下载」文件夹下的 `oppo`；按 Known Folder 解析，本机当前指向 NAS 时也正确）。取消或关闭该窗口会直接退出，不启动 aria2、不排队下载。勾选「不再提示」后以后启动直接使用已保存目录。
 3. 在程序内嵌的官方登录页完成登录（账号、密码、新设备可能出现的手机短信验证码/身份验证都由你本人输入）。**登录完成由你手动确认**：看到相册可用（或按页面提示完成“验证身份”）后，点击登录窗底部「我已完成登录，进入下载器」。程序此时才读取 Cookie 并用一次只读接口校验；通过后进入主界面，未通过会留在登录窗并提示原因（例如需先在页面内完成身份验证）。
 4. 选择来源（同步数据/备份设备的时间线或相册）、类型、拍摄日期，点击缩略图勾选（Shift 连选），或用「全选当前筛选结果」「仅选未下载」。
-5. 点击「下载所选」，在右侧「下载任务」里查看进度、暂停/继续、重试、取消或打开所在目录。
+5. 点击「下载所选」，右侧会自动打开「下载任务」面板：任务按 **已完成 / 未完成 / 下载中 / 下载失败** 四类标签筛选（默认「未完成」；「未完成」包含所有尚未完成的任务，含下载中与失败）；任务完成时自动排到任务列表最后。可查看进度、暂停/继续、重试、取消或打开所在目录。
 
 原件保存规则：`<下载目录>\<拍摄年份>\<拍摄年份-月份>\<原文件名>`（优先 `datetaken`，依次回退 `createTime`、`uploadTime`、`fileModifyTime`、`updateTime`）。Windows 非法文件名字符替换为 `_`，尾随点/空格去除，`CON`/`NUL`/`COM1` 等保留名前加 `_`。已存在且完整（无 `.aria2` 控制文件且大小与云端一致）的同名文件跳过；同名但大小不同/有残留文件时不覆盖，另存为 `原名 (1).扩展名`、`原名 (2)...`。
 

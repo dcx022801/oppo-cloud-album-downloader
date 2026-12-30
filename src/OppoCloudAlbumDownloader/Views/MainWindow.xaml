@@ -20,6 +20,7 @@
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="本次下载目录：" Foreground="#6B7280" VerticalAlignment="Center"/>
                     <TextBlock x:Name="RootPathText" Foreground="#111827" MaxWidth="420" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,16,0"/>
+                    <Button Content="声明" Style="{StaticResource ToolButton}" Click="AboutButton_Click"/>
                     <Button x:Name="TasksButton" Content="下载任务" Style="{StaticResource ToolButton}" Click="TasksButton_Click"/>
                     <Button Content="设置" Style="{StaticResource ToolButton}" Click="SettingsButton_Click" Margin="0"/>
                 </StackPanel>
@@ -28,8 +29,9 @@
 
         <Border DockPanel.Dock="Bottom" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="14,6">
             <DockPanel>
-                <TextBlock x:Name="StatusText" Text="{Binding StatusMessage}" Foreground="#6B7280" TextTrimming="CharacterEllipsis"/>
-                <TextBlock x:Name="TaskSummaryText" DockPanel.Dock="Right" Foreground="#6B7280"/>
+                <TextBlock x:Name="TaskSummaryText" DockPanel.Dock="Right" Foreground="#6B7280" VerticalAlignment="Center" Margin="10,0,0,0"/>
+                <TextBlock DockPanel.Dock="Right" Text="GPL-2.0-or-later · 使用 aria2 1.37.0 · 源码：github.com/dcx022801/oppo-cloud-album-downloader" Foreground="#9CA3AF" FontSize="11" VerticalAlignment="Center" Margin="10,0,0,0"/>
+                <TextBlock x:Name="StatusText" Text="{Binding StatusMessage}" Foreground="#6B7280" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
             </DockPanel>
         </Border>
 
@@ -142,7 +144,13 @@
                         <Button DockPanel.Dock="Right" Content="关闭" Style="{StaticResource ToolButton}" Click="TasksButton_Click" Margin="0"/>
                         <TextBlock Text="下载任务" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
                     </DockPanel>
-                    <ListBox x:Name="TaskList" BorderThickness="0" ItemsSource="{Binding Tasks}" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <UniformGrid DockPanel.Dock="Top" Rows="2" Columns="2" Margin="0,0,0,8">
+                        <RadioButton x:Name="CompletedTab" GroupName="TaskFilter" Style="{StaticResource TaskTab}" Content="已完成" Checked="TaskTab_Checked" Margin="0,0,3,3"/>
+                        <RadioButton x:Name="UnfinishedTab" GroupName="TaskFilter" Style="{StaticResource TaskTab}" Content="未完成" IsChecked="True" Checked="TaskTab_Checked" Margin="3,0,0,3"/>
+                        <RadioButton x:Name="DownloadingTab" GroupName="TaskFilter" Style="{StaticResource TaskTab}" Content="下载中" Checked="TaskTab_Checked" Margin="0,3,3,0"/>
+                        <RadioButton x:Name="FailedTab" GroupName="TaskFilter" Style="{StaticResource TaskTab}" Content="下载失败" Checked="TaskTab_Checked" Margin="3,3,0,0"/>
+                    </UniformGrid>
+                    <ListBox x:Name="TaskList" BorderThickness="0" ItemsSource="{Binding VisibleTasks}" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemTemplate>
                             <DataTemplate>
                                 <Border BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,8">

@@ -208,11 +208,35 @@ public partial class MainWindow : Window
 
     private void UpdateTaskUi()
     {
-        var active = _vm.Tasks.Count(t => t.State is DownloadState.Queued or DownloadState.Downloading or DownloadState.Paused);
+        var total = _vm.Tasks.Count;
         var completed = _vm.Tasks.Count(t => t.State == DownloadState.Completed);
+        var downloading = _vm.Tasks.Count(t => t.State is DownloadState.Downloading or DownloadState.Paused);
         var failed = _vm.Tasks.Count(t => t.State == DownloadState.Failed);
+        var active = _vm.Tasks.Count(t => t.State is DownloadState.Queued or DownloadState.Downloading or DownloadState.Paused);
+        var unfinished = total - completed;
+        CompletedTab.Content = $"已完成 {completed}";
+        UnfinishedTab.Content = $"未完成 {unfinished}";
+        DownloadingTab.Content = $"下载中 {downloading}";
+        FailedTab.Content = $"下载失败 {failed}";
         TasksButton.Content = active > 0 ? $"下载任务 ({active})" : "下载任务";
-        TaskSummaryText.Text = _vm.Tasks.Count == 0 ? "" : $"活动 {active} · 已完成 {completed} · 失败 {failed}";
+        TaskSummaryText.Text = total == 0 ? "" : $"活动 {active} · 已完成 {completed} · 失败 {failed}";
+    }
+
+    private void TaskTab_Checked(object sender, RoutedEventArgs e)
+    {
+        // XAML 初始化时「未完成」的 Checked 会先于 _vm 赋值触发，必须忽略。
+        if (_vm == null) return;
+        if (ReferenceEquals(sender, CompletedTab)) _vm.SetTaskFilter(TaskFilter.Completed);
+        else if (ReferenceEquals(sender, DownloadingTab)) _vm.SetTaskFilter(TaskFilter.Downloading);
+        else if (ReferenceEquals(sender, FailedTab)) _vm.SetTaskFilter(TaskFilter.Failed);
+        else _vm.SetTaskFilter(TaskFilter.Unfinished);
+        UpdateTaskUi();
+    }
+
+    private void AboutButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new AboutWindow { Owner = this };
+        dlg.ShowDialog();
     }
 
     private async void DayRow_Loaded(object sender, RoutedEventArgs e)
