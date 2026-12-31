@@ -234,6 +234,44 @@ internal static class Program
             }
         });
 
+        Test("批量清理索引只写盘一次且不长时间阻塞", () =>
+        {
+            var dir = NewTestDir();
+            Environment.SetEnvironmentVariable("OPPO_CLOUD_DATA_DIR", dir);
+            try
+            {
+                const int count = 3000;
+                var idx = new IndexStore();
+                for (int i = 0; i < count; i++)
+                {
+                    idx.SetDeferred(new DownloadRecord
+                    {
+                        GlobalUniqId = "g" + i,
+                        FileName = "f" + i + ".jpg",
+                        FileSize = 10,
+                        FinalPath = Path.Combine(dir, "missing", "f" + i + ".jpg"),
+                        Status = i % 3 == 0 ? "Completed" : "Interrupted",
+                    });
+                }
+                idx.Save();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var changed = IndexMaintenance.CleanupIncomplete(idx);
+                sw.Stop();
+                Equal(count, changed, "应更新全部记录");
+                Assert(sw.ElapsedMilliseconds < 5000, "批量清理耗时过长：" + sw.ElapsedMilliseconds + " ms");
+                Assert(idx.All.All(r => r.Status == "Interrupted"), "缺失文件的记录应标记为 Interrupted");
+                var idx2 = new IndexStore();
+                idx2.Load();
+                Equal(count, idx2.All.Count(), "清理结果应只写盘一次并完整保存");
+                Assert(idx2.All.All(r => r.Status == "Interrupted"), "落盘后的记录状态错误");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("OPPO_CLOUD_DATA_DIR", null);
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
         Console.WriteLine($"\n总计：通过 {_passed}，失败 {_failed}");
         return _failed == 0 ? 0 : 1;
     }

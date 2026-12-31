@@ -115,9 +115,66 @@ public sealed class IndexStore
         Save();
     }
 
+    /// <summary>只更新内存，不立即写盘。批量改动后由调用方统一调用一次 Save。</summary>
+    public void SetDeferred(DownloadRecord rec)
+    {
+        rec.UpdatedAt = DateTime.Now;
+        _map[rec.GlobalUniqId] = rec;
+    }
+
     public void Remove(string globalUniqId)
     {
         if (_map.Remove(globalUniqId)) Save();
+    }
+}
+
+/// <summary>下载索引的批量维护。避免在启动时逐条写盘导致界面长时间卡住。</summary>
+public static class IndexMaintenance
+{
+    /// <summary>清理上次会话的未完成记录，并把确认完整的文件改回 Completed。只在最后写盘一次。</summary>
+    public static int CleanupIncomplete(IndexStore index)
+    {
+        int changed = 0;
+        foreach (var rec in index.All.ToList())
+        {
+            try
+            {
+                if (rec.Status == "Completed")
+                {
+                    if (!PathService.IsCompleteOnDisk(rec.FinalPath, rec.FileSize))
+                    {
+                        rec.Status = "Interrupted";
+                        rec.Error = "本地文件不完整，请重试";
+                        index.SetDeferred(rec);
+                        changed++;
+                    }
+                    continue;
+                }
+                if (!string.IsNullOrEmpty(rec.FinalPath))
+                {
+                    if (File.Exists(rec.FinalPath) && rec.FileSize > 0 && new FileInfo(rec.FinalPath).Length == rec.FileSize && !File.Exists(rec.FinalPath + ".aria2"))
+                    {
+                        rec.Status = "Completed";
+                        rec.Error = null;
+                        index.SetDeferred(rec);
+                        changed++;
+                        continue;
+                    }
+                    if (File.Exists(rec.FinalPath)) File.Delete(rec.FinalPath);
+                    if (File.Exists(rec.FinalPath + ".aria2")) File.Delete(rec.FinalPath + ".aria2");
+                }
+                rec.Status = "Interrupted";
+                rec.Error = "上次会话未完成，请重试";
+                index.SetDeferred(rec);
+                changed++;
+            }
+            catch (Exception ex)
+            {
+                Logger.Info("清理未完成下载失败：" + ex.GetType().Name);
+            }
+        }
+        if (changed > 0) index.Save();
+        return changed;
     }
 }
 

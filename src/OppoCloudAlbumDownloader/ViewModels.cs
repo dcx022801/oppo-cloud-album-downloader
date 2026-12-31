@@ -292,9 +292,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public async Task InitializeAsync(bool keepIncompleteFiles = false)
     {
-        _index.Load();
-        // 接管正在下载的进程时，未完成文件正由 aria2 写入，不能按“上次会话残留”删除。
-        if (!keepIncompleteFiles) CleanupIncompleteFromIndex();
+        // 索引可能有上万条且下载目录在网络盘上；放到后台线程并批量写盘一次，避免登录后主窗口白屏卡死。
+        StatusMessage = "正在加载下载索引…";
+        await Task.Run(() =>
+        {
+            _index.Load();
+            // 接管正在下载的进程时，未完成文件正由 aria2 写入，不能按“上次会话残留”删除。
+            if (!keepIncompleteFiles) IndexMaintenance.CleanupIncomplete(_index);
+        }, _lifetimeCts.Token);
         var devices = await _api.GetDevicesAsync(_lifetimeCts.Token);
         // 登录态自动续期：进入主界面后先刷新一次，之后每 3 分钟调用 /ucweb/token/v1/refresh；
         // 各接口遇到 401/403 时也会在 OppoApiClient 内部再刷新并重试一次。
@@ -459,45 +464,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             }
         }
         catch { }
-    }
-
-    private void CleanupIncompleteFromIndex()
-    {
-        foreach (var rec in _index.All.ToList())
-        {
-            try
-            {
-                if (rec.Status == "Completed")
-                {
-                    if (!PathService.IsCompleteOnDisk(rec.FinalPath, rec.FileSize))
-                    {
-                        rec.Status = "Interrupted";
-                        rec.Error = "本地文件不完整，请重试";
-                        _index.Set(rec);
-                    }
-                    continue;
-                }
-                if (!string.IsNullOrEmpty(rec.FinalPath))
-                {
-                    if (File.Exists(rec.FinalPath) && rec.FileSize > 0 && new FileInfo(rec.FinalPath).Length == rec.FileSize && !File.Exists(rec.FinalPath + ".aria2"))
-                    {
-                        rec.Status = "Completed";
-                        rec.Error = null;
-                        _index.Set(rec);
-                        continue;
-                    }
-                    if (File.Exists(rec.FinalPath)) File.Delete(rec.FinalPath);
-                    if (File.Exists(rec.FinalPath + ".aria2")) File.Delete(rec.FinalPath + ".aria2");
-                }
-                rec.Status = "Interrupted";
-                rec.Error = "上次会话未完成，请重试";
-                _index.Set(rec);
-            }
-            catch (Exception ex)
-            {
-                Logger.Info("清理未完成下载失败：" + ex.GetType().Name);
-            }
-        }
     }
 
     public async Task LoadMoreAsync()
