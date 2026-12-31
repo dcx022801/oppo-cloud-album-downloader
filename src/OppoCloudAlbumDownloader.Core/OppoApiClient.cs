@@ -512,13 +512,18 @@ public sealed class OppoApiClient : IDisposable
     /// 解析单文件原件下载地址：GET download_file 得到 302 的自包含签名媒体地址（无需 Cookie）。
     /// 若服务端直接 200，则返回原请求地址。401/403/222 时刷新签名并重试一次。
     /// </summary>
-    public async Task<string> ResolveDownloadUrlAsync(AlbumItem item, string modeType, string deviceId, CancellationToken ct = default)
+    /// <summary>对文件名做 URL 编码。默认单次编码；个别历史版本的请求使用双重编码，作为兼容回退。</summary>
+    public static string EncodeDownloadFileName(string fileName, bool doubleEncode = false) =>
+        doubleEncode ? Uri.EscapeDataString(Uri.EscapeDataString(fileName)) : Uri.EscapeDataString(fileName);
+
+    public async Task<string> ResolveDownloadUrlAsync(AlbumItem item, string modeType, string deviceId, CancellationToken ct = default, bool doubleEncodeFileName = false)
     {
         for (int attempt = 0; attempt < 2; attempt++)
         {
             await EnsureAuthAsync(false, ct);
             var ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var fileName = Uri.EscapeDataString(Uri.EscapeDataString(item.FileName)); // 复现 encodeURIComponent + 表单编码
+            // 实测：文件名含中文、空格、&、括号时，双重编码会让媒体服务器返回 403；单次编码才是正确的 GET 参数形式。
+            var fileName = EncodeDownloadFileName(item.FileName, doubleEncodeFileName);
             var url = $"{BaseUrl}/albumpc/v4/download_file?businessType={Uri.EscapeDataString(modeType)}&deviceId={Uri.EscapeDataString(deviceId)}&sign={Uri.EscapeDataString(_token)}&fileId={Uri.EscapeDataString(item.OosId)}&fileName={fileName}&bucket={Uri.EscapeDataString(_bucket)}&globalUniqId={Uri.EscapeDataString(item.GlobalUniqId)}&ts={ts}";
             using var resp = await SendRetryAsync(() => CreateGetRequest(url), ct);
             if (resp.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)

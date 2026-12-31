@@ -201,6 +201,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private DateTime _cooldownUntilUtc = DateTime.MinValue;
     private int _throttleStrikes;
     private static readonly TimeSpan DownloadStartInterval = TimeSpan.FromMilliseconds(350);
+    private bool _doubleEncodeFileName;
+    private int _consecutiveSafeName403;
     private readonly SemaphoreSlim _cacheSaveGate = new(1, 1);
     private string _accountCacheKey = "";
     private int _sourceGeneration;
@@ -1066,6 +1068,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         var ct = _lifetimeCts.Token;
         int maxAttempts = 1 + Math.Max(0, _settings.Settings.MaxRetries);
         bool done = false;
+        bool useDoubleEncode = _doubleEncodeFileName;
+        int encodingAttempts = 0;
+        int authRefreshAttempts = 0;
         string? reservedPath = null;
         try
         {
@@ -1113,7 +1118,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                         NotifyStateChanged();
                         await WaitIfPausedAsync(ct);
                         await WaitForStartSlotAsync(ct);
-                        var url = await _api.ResolveDownloadUrlAsync(model, task.ModeType, task.DeviceId, ct);
+                        var url = await _api.ResolveDownloadUrlAsync(model, task.ModeType, task.DeviceId, ct, useDoubleEncode);
                         if (!_aria2.IsRunning) await StartAria2Async();
                         task.Gid = await _aria2.AddUriAsync(url, task.OutFileName, task.Dir, ct);
                     }
@@ -1173,6 +1178,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                             }
                             if (actualSize == expectedSize)
                             {
+                                _doubleEncodeFileName = useDoubleEncode;
                                 MarkCompleted(task, finalPath);
                                 done = true;
                                 break;
@@ -1220,14 +1226,47 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 {
                     var detail = ex is DownloadAttemptException de ? de.LogDetail : ex.GetType().Name;
                     Logger.Info("下载尝试失败（第 " + (attempt + 1) + " 次）：" + detail);
-                    // 媒体直链即使刚签名也返回 403，说明是服务端限流；整队冷却，不逐任务连续刷新和重试。
-                    if (ex is DownloadAttemptException dx && dx.HttpStatus is 401 or 403)
+                    if (ex is DownloadAttemptException dx && dx.HttpStatus == 403)
                     {
-                        task.ErrorMessage = dx.Message;
-                        task.State = DownloadState.Paused;
-                        item.State = DownloadState.Paused;
+                        // 单次编码被拒时自动回退到双重编码；两种都失败说明是该文件本身被拒，跳过它继续队列。
+                        if (encodingAttempts == 0)
+                        {
+                            encodingAttempts++;
+                            useDoubleEncode = !useDoubleEncode;
+                            Logger.Info("下载地址返回 HTTP 403，切换文件名编码重试");
+                            await StopAndCleanupAsync(task);
+                            attempt--;
+                            continue;
+                        }
                         await StopAndCleanupAsync(task);
-                        await HandleRateLimitAsync(ct);
+                        var safeName = string.Equals(Uri.EscapeDataString(model.FileName), model.FileName, StringComparison.Ordinal);
+                        if (safeName && Interlocked.Increment(ref _consecutiveSafeName403) >= 3)
+                        {
+                            Interlocked.Exchange(ref _consecutiveSafeName403, 0);
+                            Logger.Info("连续多个普通文件名返回 HTTP 403，按服务端限流处理");
+                            attempt--;
+                            await HandleRateLimitAsync(ct);
+                            continue;
+                        }
+                        Logger.Info("两种文件名编码均返回 HTTP 403，跳过该文件");
+                        Fail(task, "HTTP 403：下载地址被拒绝（已尝试两种文件名编码）");
+                        done = true;
+                        break;
+                    }
+                    if (ex is DownloadAttemptException dx401 && dx401.HttpStatus == 401 && authRefreshAttempts == 0)
+                    {
+                        authRefreshAttempts++;
+                        Logger.Info("下载地址返回 HTTP 401，刷新下载签名后重试");
+                        await StopAndCleanupAsync(task);
+                        try
+                        {
+                            await _api.RefreshDownloadAuthAsync(ct);
+                            Logger.Info("下载签名已刷新");
+                        }
+                        catch (Exception rex) when (rex is not OperationCanceledException)
+                        {
+                            Logger.Info("刷新下载签名失败：" + rex.GetType().Name);
+                        }
                         attempt--;
                         continue;
                     }
@@ -1407,6 +1446,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private void NoteDownloadSuccess()
     {
+        Interlocked.Exchange(ref _consecutiveSafeName403, 0);
         bool cleared;
         lock (_rateGate)
         {

@@ -8,7 +8,7 @@
     <RootNamespace>OppoCloudAlbumDownloader</RootNamespace>
     <AssemblyName>OppoCloudAlbumDownloader</AssemblyName>
     <LangVersion>latest</LangVersion>
-    <Version>0.0.8</Version>
+    <Version>0.0.9</Version>
     <Product>OPPO 云相册下载器</Product>
     <PlatformTarget>x64</PlatformTarget>
   </PropertyGroup>

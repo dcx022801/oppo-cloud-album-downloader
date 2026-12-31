@@ -99,6 +99,20 @@ internal static class Program
             Equal("未命名文件", PathService.SanitizeFileName("   "));
         });
 
+        Test("下载文件名编码：默认单次编码，保留双重编码回退", () =>
+        {
+            Equal("%E7%83%AD%E6%B0%B4%E5%99%A8%26%E9%A9%AC%E6%A1%B6.jpg",
+                OppoApiClient.EncodeDownloadFileName("热水器&马桶.jpg"), "单次编码应正确转义中文与 &");
+            Equal("%E5%9B%BE%E7%89%87%202026-4-23%202257.png",
+                OppoApiClient.EncodeDownloadFileName("图片 2026-4-23 2257.png"), "空格应编码为 %20");
+            Equal("IMG_20260101_000000.jpg",
+                OppoApiClient.EncodeDownloadFileName("IMG_20260101_000000.jpg"), "纯 ASCII 文件名应保持不变");
+            var single = OppoApiClient.EncodeDownloadFileName("热水器&马桶.jpg");
+            var dbl = OppoApiClient.EncodeDownloadFileName("热水器&马桶.jpg", true);
+            Assert(single != dbl, "双重编码回退应与单次编码不同");
+            Equal(Uri.EscapeDataString(single), dbl, "双重编码应等于对单次编码结果再编码");
+        });
+
         Test("下载目录解析与 Known Folder", () =>
         {
             Assert(PathService.GetDownloadsFolder().Length > 0, "下载目录为空");
