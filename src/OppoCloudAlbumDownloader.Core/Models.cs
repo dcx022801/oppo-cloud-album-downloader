@@ -11,6 +11,8 @@ public sealed class AppSettings
     public int MaxConcurrentDownloads { get; set; } = 3;
     public int ConnectionsPerFile { get; set; } = 1;
     public int MaxRetries { get; set; } = 5;
+    /// <summary>识别登录账户并记住每个来源的加载位置，默认开启。</summary>
+    public bool RememberLoadedContent { get; set; } = true;
 }
 
 public sealed class DeviceOption

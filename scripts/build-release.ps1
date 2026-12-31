@@ -1,7 +1,7 @@
 ﻿param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
-    [string]$Version = "0.0.7",
+    [string]$Version = "0.0.8",
     [string]$LocalSource = ""
 )
 $ErrorActionPreference = "Stop"

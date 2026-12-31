@@ -40,6 +40,7 @@ public sealed class OppoApiClient : IDisposable
     public bool PlayVideo { get; private set; }
     public OppoSession Session => _session;
     public string RouteHost => _mediaHost;
+    public string AccountUserId { get; private set; } = "";
 
     public OppoApiClient(OppoSession session)
     {
@@ -310,6 +311,7 @@ public sealed class OppoApiClient : IDisposable
                     _uploadToken = sign.UploadToken;
                     _bucket = route.Route.Bucket;
                     _mediaHost = route.Route.Address[0].TrimEnd('/');
+                    AccountUserId = route.Route.UserId ?? "";
                     PlayVideo = route.PlayVideo;
                     _tokenFetchedAt = DateTime.UtcNow;
                     return;

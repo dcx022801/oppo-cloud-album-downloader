@@ -205,11 +205,13 @@ internal static class Program
                 Equal(3, svc.Settings.MaxConcurrentDownloads, "默认并发");
                 Equal(1, svc.Settings.ConnectionsPerFile, "默认连接");
                 Equal(5, svc.Settings.MaxRetries, "默认重试");
+                Assert(svc.Settings.RememberLoadedContent, "按账户记住加载位置应默认开启");
                 svc.Settings.MaxConcurrentDownloads = 99;
                 svc.Settings.ConnectionsPerFile = 0;
                 svc.Settings.MaxRetries = 20;
                 svc.Settings.DownloadRoot = @"D:\测试目录";
                 svc.Settings.SkipStartupDirectoryPrompt = true;
+                svc.Settings.RememberLoadedContent = false;
                 svc.Save();
                 var svc2 = new SettingsService();
                 svc2.Load();
@@ -218,6 +220,7 @@ internal static class Program
                 Equal(10, svc2.Settings.MaxRetries);
                 Equal(@"D:\测试目录", svc2.Settings.DownloadRoot);
                 Assert(svc2.Settings.SkipStartupDirectoryPrompt, "跳过提示未保存");
+                Assert(!svc2.Settings.RememberLoadedContent, "关闭加载位置记录未保存");
             }
             finally
             {
@@ -241,6 +244,52 @@ internal static class Program
                 Assert(rec != null && rec.FileSize == 5 && rec.Status == "Completed" && rec.FinalPath.EndsWith("a.jpg"), "索引记录读取失败");
                 idx2.Remove("abc");
                 Assert(idx2.Get("abc") == null, "索引删除失败");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("OPPO_CLOUD_DATA_DIR", null);
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
+        Test("账户加载缓存：按账户隔离并保存游标与条目", () =>
+        {
+            var dir = NewTestDir();
+            Environment.SetEnvironmentVariable("OPPO_CLOUD_DATA_DIR", dir);
+            try
+            {
+                var s1 = new OppoSession();
+                s1.UpsertCookie("USER_ID_DIGEST", "digest-a", ".oppo.com", "/");
+                var s2 = new OppoSession();
+                s2.UpsertCookie("USER_ID_DIGEST", "digest-b", ".oppo.com", "/");
+                var k1 = AccountLoadCache.GetAccountKey(s1);
+                var k2 = AccountLoadCache.GetAccountKey(s2);
+                Equal(32, k1.Length, "账户哈希长度");
+                Assert(k1 != k2, "不同账户应隔离");
+                Equal(k1, AccountLoadCache.GetAccountKey(s1), "同一账户应稳定");
+                var fallbackKey = AccountLoadCache.GetAccountKey(new OppoSession(), "user-1");
+                Equal(32, fallbackKey.Length, "Cookie 缺失时应可用账户号回退");
+                Assert(fallbackKey != k1, "不同来源的账户标识不应冲突");
+
+                var timeline = new SourceOption { Device = new DeviceOption { DeviceId = "syncAll", ModeType = "sync" } };
+                var album = new SourceOption { Device = timeline.Device, Album = new AlbumDirItem { AlbumId = "album-1" } };
+                var timelineKey = AccountLoadCache.GetSourceKey(timeline);
+                var albumKey = AccountLoadCache.GetSourceKey(album);
+                Assert(timelineKey != albumKey, "时间线与相册来源应隔离");
+
+                AccountLoadCache.Save(k1, timelineKey, new SourceCacheSnapshot
+                {
+                    Items = new List<AlbumItem> { new() { GlobalUniqId = "g1", FileName = "a.jpg", UserId = "raw-user" } },
+                    TimelineCursor = "cursor-1",
+                    FirstTimelinePage = false,
+                    TimelineFinal = false,
+                });
+                var loaded = AccountLoadCache.Load(k1, timelineKey);
+                Assert(loaded != null && loaded.Items.Count == 1, "缓存快照应可读取");
+                Equal("cursor-1", loaded!.TimelineCursor, "分页游标");
+                Assert(!loaded.FirstTimelinePage && !loaded.TimelineFinal, "分页状态应保留");
+                Assert(loaded.Items[0].UserId == null, "缓存不应保存原始账户号");
+                Assert(AccountLoadCache.Load(k2, timelineKey) == null, "其他账户不应读到该缓存");
             }
             finally
             {

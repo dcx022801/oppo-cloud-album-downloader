@@ -13,6 +13,7 @@ public partial class SettingsWindow : Window
         _service = service;
         DirBox.Text = service.Settings.DownloadRoot ?? "";
         SkipCheck.IsChecked = service.Settings.SkipStartupDirectoryPrompt;
+        RememberCheck.IsChecked = service.Settings.RememberLoadedContent;
         ConcurrentBox.Text = service.Settings.MaxConcurrentDownloads.ToString();
         ConnectionsBox.Text = "1";
         RetriesBox.Text = service.Settings.MaxRetries.ToString();
@@ -31,6 +32,7 @@ public partial class SettingsWindow : Window
         int.TryParse(RetriesBox.Text.Trim(), out var r);
         _service.Settings.DownloadRoot = DirBox.Text.Trim();
         _service.Settings.SkipStartupDirectoryPrompt = SkipCheck.IsChecked == true;
+        _service.Settings.RememberLoadedContent = RememberCheck.IsChecked != false;
         _service.Settings.MaxConcurrentDownloads = Math.Clamp(c, 1, 8);
         _service.Settings.ConnectionsPerFile = 1;
         _service.Settings.MaxRetries = Math.Clamp(r, 0, 10);

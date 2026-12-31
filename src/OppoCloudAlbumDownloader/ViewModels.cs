@@ -201,6 +201,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private DateTime _cooldownUntilUtc = DateTime.MinValue;
     private int _throttleStrikes;
     private static readonly TimeSpan DownloadStartInterval = TimeSpan.FromMilliseconds(350);
+    private readonly SemaphoreSlim _cacheSaveGate = new(1, 1);
+    private string _accountCacheKey = "";
+    private int _sourceGeneration;
 
     private SourceOption? _currentSource;
     private AlbumItemViewModel? _anchor;
@@ -223,13 +226,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// <summary>重新登录后替换内存中的会话 Cookie 并清空缓存签名。</summary>
     public void ReplaceSession(OppoSession session)
     {
+        var oldKey = _accountCacheKey;
         _api.Session.ReplaceAll(session.Cookies);
         _api.ClearAuth();
+        _accountCacheKey = AccountLoadCache.GetAccountKey(session);
         _downloadsPaused = false;
         Interlocked.Exchange(ref _loginPromptPosted, 0);
         StatusMessage = "已重新登录，继续下载。";
         NotifyStateChanged();
         Pump();
+        if (!string.IsNullOrEmpty(_accountCacheKey) && !string.Equals(oldKey, _accountCacheKey, StringComparison.Ordinal) && _currentSource != null)
+            _ = SwitchSourceAsync(_currentSource);
     }
 
     public event Action? LoginExpired;
@@ -279,6 +286,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _settings = settings;
         DownloadRoot = downloadRoot;
         _api = new OppoApiClient(session);
+        _accountCacheKey = AccountLoadCache.GetAccountKey(session);
+        Logger.Info(string.IsNullOrEmpty(_accountCacheKey) ? "账户加载缓存：尚未识别账户" : "账户加载缓存：已识别账户");
     }
 
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>
@@ -400,9 +409,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         return result;
     }
 
-    public async Task SwitchSourceAsync(SourceOption source)
+    public async Task SwitchSourceAsync(SourceOption source, bool forceFresh = false)
     {
         CancelLoadAll();
+        var generation = Interlocked.Increment(ref _sourceGeneration);
         _currentSource = source;
         _currentSourceItems.Clear();
         _displayOrder.Clear();
@@ -413,12 +423,76 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _albumCursor = "";
         _albumHasMore = false;
         Rows.Clear();
+        var ct = _lifetimeCts.Token;
         ProgressChanged?.Invoke("正在加载…");
+        bool restored = false;
         try
         {
-            await LoadPageAsync(_lifetimeCts.Token);
-            ApplyFilters();
-            StatusMessage = $"已加载 {_currentSourceItems.Count} 项";
+            var accountKey = EnsureAccountCacheKey();
+            if (!forceFresh && _settings.Settings.RememberLoadedContent && !string.IsNullOrEmpty(accountKey))
+            {
+                ProgressChanged?.Invoke("正在恢复上次加载位置…");
+                var sourceKey = AccountLoadCache.GetSourceKey(source);
+                var restoredData = await Task.Run<(SourceCacheSnapshot Snapshot, List<AlbumItemViewModel> Items)?>(() =>
+                {
+                    var snap = AccountLoadCache.Load(accountKey, sourceKey);
+                    if (snap == null || snap.Items.Count == 0) return null;
+                    var vms = new List<AlbumItemViewModel>(snap.Items.Count);
+                    foreach (var item in snap.Items)
+                    {
+                        if (string.IsNullOrEmpty(item.GlobalUniqId)) continue;
+                        var vm = new AlbumItemViewModel(item);
+                        // 缓存恢复先信任索引状态，磁盘复核放到后台，避免启动时逐条等待网络盘。
+                        ApplyIndexState(vm, verifyDisk: false);
+                        vms.Add(vm);
+                    }
+                    return (Snapshot: snap, Items: vms);
+                }, ct);
+                if (restoredData != null && generation == _sourceGeneration && ReferenceEquals(_currentSource, source))
+                {
+                    var snap = restoredData.Value.Snapshot;
+                    _firstTimelinePage = snap.FirstTimelinePage;
+                    _timelineCursor = snap.TimelineCursor ?? "";
+                    _timelineFinal = snap.TimelineFinal;
+                    _albumCursor = snap.AlbumCursor ?? "";
+                    _albumHasMore = snap.AlbumHasMore;
+                    foreach (var vm in restoredData.Value.Items)
+                    {
+                        if (_itemsById.TryGetValue(vm.GlobalId, out var existing))
+                        {
+                            if (!_currentSourceItems.Contains(existing)) _currentSourceItems.Add(existing);
+                        }
+                        else
+                        {
+                            _itemsById[vm.GlobalId] = vm;
+                            _currentSourceItems.Add(vm);
+                        }
+                    }
+                    ApplyFilters();
+                    OnPropertyChanged(nameof(HasMore));
+                    StatusMessage = $"已从本机缓存恢复 {_currentSourceItems.Count} 项，正在获取最新内容…";
+                    restored = true;
+                    _ = VerifyRestoredStatesAsync(source, generation, restoredData.Value.Items.ToList(), ct);
+                    try
+                    {
+                        await RefreshNewestPageAsync(source, generation, ct);
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex)
+                    {
+                        Logger.Info("获取最新内容失败：" + ex.GetType().Name);
+                        StatusMessage = $"已从本机缓存恢复 {_currentSourceItems.Count} 项；获取最新内容失败，可稍后点刷新。";
+                    }
+                    await SaveSourceCacheAsync(generation, CancellationToken.None);
+                }
+            }
+            if (!restored)
+            {
+                await LoadPageAsync(ct);
+                ApplyFilters();
+                StatusMessage = $"已加载 {_currentSourceItems.Count} 项";
+                await SaveSourceCacheAsync(generation, CancellationToken.None);
+            }
         }
         finally
         {
@@ -426,6 +500,101 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
         OnPropertyChanged(nameof(CurrentSource));
         OnPropertyChanged(nameof(CurrentSourceCount));
+    }
+
+    private string EnsureAccountCacheKey()
+    {
+        if (string.IsNullOrEmpty(_accountCacheKey))
+        {
+            _accountCacheKey = AccountLoadCache.GetAccountKey(_api.Session, _api.AccountUserId);
+            if (!string.IsNullOrEmpty(_accountCacheKey)) Logger.Info("账户加载缓存：已识别账户");
+        }
+        return _accountCacheKey;
+    }
+
+    /// <summary>缓存恢复后从顶部取最新一页并合并新条目；保留快照中指向更早内容的分页游标。</summary>
+    private async Task RefreshNewestPageAsync(SourceOption source, int generation, CancellationToken ct)
+    {
+        var device = source.Device;
+        var before = _currentSourceItems.Count;
+        if (source.IsTimeline)
+        {
+            var data = await _api.GetDayViewAsync("", true, device.ModeType, device.DeviceId, ct);
+            if (generation != _sourceGeneration || !ReferenceEquals(_currentSource, source)) return;
+            foreach (var group in data.Items)
+                foreach (var item in group.CloudAlbumItemList)
+                    AddSourceItem(item);
+        }
+        else
+        {
+            var data = await _api.GetAlbumDirDetailAsync(source.Album!.AlbumId ?? "", "", device.ModeType, device.DeviceId, ct);
+            if (generation != _sourceGeneration || !ReferenceEquals(_currentSource, source)) return;
+            foreach (var group in data.Items)
+                foreach (var item in group.AlbumH5ItemList)
+                    AddSourceItem(item);
+        }
+        ApplyFilters();
+        StatusMessage = before == _currentSourceItems.Count
+            ? $"已恢复 {before} 项（最新内容无变化）"
+            : $"已恢复并更新：现共 {_currentSourceItems.Count} 项";
+        OnPropertyChanged(nameof(HasMore));
+    }
+
+    /// <summary>缓存先显示，再在后台复核已完成记录的文件；缺失或损坏的改回未下载。</summary>
+    private async Task VerifyRestoredStatesAsync(SourceOption source, int generation, List<AlbumItemViewModel> items, CancellationToken ct)
+    {
+        try
+        {
+            var completed = items.Where(i => i.State == DownloadState.Completed).ToList();
+            if (completed.Count == 0) return;
+            var missing = await Task.Run(() => completed.Where(v =>
+            {
+                var rec = _index.Get(v.GlobalId);
+                return rec == null || !PathService.IsCompleteOnDisk(rec.FinalPath, v.Model.FileSize);
+            }).ToList(), ct);
+            if (missing.Count == 0 || generation != _sourceGeneration || !ReferenceEquals(_currentSource, source) || ct.IsCancellationRequested) return;
+            foreach (var vm in missing)
+            {
+                vm.State = DownloadState.NotDownloaded;
+                vm.Progress = 0;
+                vm.ErrorMessage = null;
+                vm.Notify();
+            }
+            ApplyFilters();
+            StatusMessage = $"本机缓存有 {missing.Count} 项文件已缺失，已标为未下载。";
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Logger.Info("复核缓存文件失败：" + ex.GetType().Name); }
+    }
+
+    private async Task SaveSourceCacheAsync(int generation, CancellationToken ct)
+    {
+        if (!_settings.Settings.RememberLoadedContent) return;
+        var accountKey = EnsureAccountCacheKey();
+        var src = _currentSource;
+        if (string.IsNullOrEmpty(accountKey) || src == null || generation != _sourceGeneration) return;
+        var sourceKey = AccountLoadCache.GetSourceKey(src);
+        var snapshot = new SourceCacheSnapshot
+        {
+            Items = _currentSourceItems.Select(i => i.Model).ToList(),
+            TimelineCursor = _timelineCursor,
+            FirstTimelinePage = _firstTimelinePage,
+            TimelineFinal = _timelineFinal,
+            AlbumCursor = _albumCursor,
+            AlbumHasMore = _albumHasMore,
+        };
+        try
+        {
+            await _cacheSaveGate.WaitAsync(ct);
+            try
+            {
+                if (generation != _sourceGeneration) return;
+                await Task.Run(() => AccountLoadCache.Save(accountKey, sourceKey, snapshot), ct);
+            }
+            finally { _cacheSaveGate.Release(); }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Logger.Info("保存来源缓存失败：" + ex.GetType().Name); }
     }
 
     private async Task LoadPageAsync(CancellationToken ct)
@@ -468,7 +637,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _currentSourceItems.Add(vm);
     }
 
-    private void ApplyIndexState(AlbumItemViewModel vm)
+    private void ApplyIndexState(AlbumItemViewModel vm, bool verifyDisk = true)
     {
         var model = vm.Model;
         var rec = _index.Get(model.GlobalUniqId);
@@ -476,6 +645,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             if (rec.Status == "Completed")
             {
+                if (!verifyDisk)
+                {
+                    vm.State = DownloadState.Completed;
+                    vm.Progress = 1;
+                    return;
+                }
                 if (PathService.IsCompleteOnDisk(rec.FinalPath, model.FileSize))
                 {
                     vm.State = DownloadState.Completed;
@@ -489,6 +664,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 vm.ErrorMessage = rec.Status == "Interrupted" ? "上次会话未完成，请重试" : (rec.Error ?? "下载失败");
             }
         }
+        if (!verifyDisk) return;
         try
         {
             var pick = PathService.ChooseTargetPath(DownloadRoot, model);
@@ -504,9 +680,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public async Task LoadMoreAsync()
     {
         if (!HasMore) return;
+        var generation = _sourceGeneration;
         await LoadPageAsync(_lifetimeCts.Token);
         ApplyFilters();
         StatusMessage = $"已加载 {_currentSourceItems.Count} 项";
+        await SaveSourceCacheAsync(generation, CancellationToken.None);
     }
 
     // ---------------- 筛选与选择 ----------------
@@ -610,6 +788,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 if (onlyUndownloaded && IsDownloadedOnDisk(i)) { i.IsSelected = false; continue; }
                 i.IsSelected = true;
             }
+            await SaveSourceCacheAsync(_sourceGeneration, CancellationToken.None);
             OnPropertyChanged(nameof(SelectionSummary));
             SelectionChanged?.Invoke();
         }
@@ -1525,6 +1704,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public async Task ShutdownAsync()
     {
+        try { await SaveSourceCacheAsync(_sourceGeneration, CancellationToken.None); } catch { }
         try { _loadAllCts?.Cancel(); } catch { }
         try { _lifetimeCts.Cancel(); } catch { }
         await _aria2.ShutdownAsync();
@@ -1537,5 +1717,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         await ShutdownAsync();
         _lifetimeCts.Dispose();
         _thumbGate.Dispose();
+        _cacheSaveGate.Dispose();
     }
 }

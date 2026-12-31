@@ -21,6 +21,7 @@ public static class AppPaths
     public static string LogsDir => Path.Combine(AppDataDir, "logs");
     public static string ThumbnailCacheDir => Path.Combine(AppDataDir, "cache", "thumbnails");
     public static string WebView2Dir => Path.Combine(AppDataDir, "webview2");
+    public static string AccountCacheDir => Path.Combine(AppDataDir, "accounts");
 }
 
 public sealed class SettingsService

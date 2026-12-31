@@ -154,7 +154,7 @@ public partial class MainWindow : Window
     {
         var src = _vm.CurrentSource;
         if (src == null) return;
-        try { await _vm.SwitchSourceAsync(src); }
+        try { await _vm.SwitchSourceAsync(src, forceFresh: true); }
         catch (Exception ex) { HandleError(ex); }
         UpdateSelectionUi();
         UpdateTaskUi();

@@ -14,6 +14,10 @@
         <CheckBox x:Name="SkipCheck" Content="不再提示（启动时直接使用已保存的目录）" Margin="0,12,0,0"/>
         <Button Content="重新开启启动询问" Width="160" Height="30" HorizontalAlignment="Left" Margin="0,10,0,0" Click="ReenablePrompt_Click"/>
 
+        <TextBlock Text="加载与账户" FontSize="16" FontWeight="SemiBold" Margin="0,20,0,0"/>
+        <CheckBox x:Name="RememberCheck" Content="识别登录账户，从上次加载的位置继续（默认开启）" Margin="0,10,0,0"/>
+        <TextBlock Text="按登录账户分别保存已加载的云端照片列表与分页位置；再次打开时先显示本机缓存，再获取最新一页。不同账户互不混用。" Foreground="#6B7280" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,0"/>
+
         <TextBlock Text="并发与重试" FontSize="16" FontWeight="SemiBold" Margin="0,20,0,0"/>
         <Grid Margin="0,10,0,0">
             <Grid.ColumnDefinitions>
