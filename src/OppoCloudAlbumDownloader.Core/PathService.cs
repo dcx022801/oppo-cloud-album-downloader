@@ -133,20 +133,21 @@ public static class PathService
         catch { return false; }
     }
 
-    /// <summary>决定最终落点：完整同名文件跳过；同名不同大小/残留文件不覆盖，改用 (1)、(2)… 后缀。</summary>
-    public static TargetPathResult ChooseTargetPath(string root, AlbumItem item)
+    /// <summary>决定最终落点：完整同名文件跳过；同名不同大小/残留文件或并发任务已预留的路径不覆盖，改用 (1)、(2)… 后缀。</summary>
+    public static TargetPathResult ChooseTargetPath(string root, AlbumItem item, ISet<string>? reserved = null)
     {
         var dir = BuildDirectory(root, PickTimestamp(item));
         var baseName = BuildBaseName(item);
         var candidate = Path.Combine(dir, baseName);
-        if (IsCompleteOnDisk(candidate, item.FileSize))
+        bool IsReserved(string path) => reserved != null && reserved.Contains(path);
+        if (!IsReserved(candidate) && IsCompleteOnDisk(candidate, item.FileSize))
             return new TargetPathResult(candidate, true);
-        if (!File.Exists(candidate) && !File.Exists(candidate + ".aria2"))
+        if (!IsReserved(candidate) && !File.Exists(candidate) && !File.Exists(candidate + ".aria2"))
             return new TargetPathResult(candidate, false);
         for (int i = 1; i < 100000; i++)
         {
             var c = Path.Combine(dir, SuffixName(baseName, i));
-            if (!File.Exists(c) && !File.Exists(c + ".aria2"))
+            if (!IsReserved(c) && !File.Exists(c) && !File.Exists(c + ".aria2"))
                 return new TargetPathResult(c, false);
         }
         throw new IOException("无法为文件生成不冲突的名称");

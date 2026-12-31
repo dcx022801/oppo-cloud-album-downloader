@@ -163,6 +163,13 @@ public sealed class OppoApiClient : IDisposable
     /// <summary>登录态变化后清空缓存的临时签名/路由，下次调用重新获取。</summary>
     public void ClearAuth() => InvalidateAuth();
 
+    /// <summary>媒体直链被拒绝（HTTP 401/403）时续期登录态并丢弃缓存的临时签名/路由。</summary>
+    public async Task RefreshDownloadAuthAsync(CancellationToken ct = default)
+    {
+        await RefreshLoginAsync(ct, force: true);
+        InvalidateAuth();
+    }
+
     /// <summary>
     /// 调用站点登录态刷新接口（POST /ucweb/token/v1/refresh）续期当前会话。
     /// 成功时若响应携带 Set-Cookie 则更新内存中的 Cookie；不抛出认证异常，失败返回 false。

@@ -149,6 +149,21 @@ internal static class Program
             Directory.Delete(root, true);
         });
 
+        Test("并发预留路径时自动改用后缀", () =>
+        {
+            var root = NewTestDir();
+            var ms = new DateTimeOffset(2026, 12, 30, 15, 30, 0, TimeSpan.FromHours(8)).ToUnixTimeMilliseconds();
+            var item = new AlbumItem { GlobalUniqId = "g2", FileName = "same.jpg", FileSize = 10, Datetaken = ms };
+            var basePath = Path.Combine(root, "2026", "2026-12", "same.jpg");
+            var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { basePath };
+            var second = PathService.ChooseTargetPath(root, item, reserved);
+            Assert(!second.AlreadyComplete, "被预留的路径不应判定为已完整");
+            Assert(second.Path.EndsWith("same (1).jpg"), "应避让已预留路径：" + second.Path);
+            reserved.Add(second.Path);
+            var third = PathService.ChooseTargetPath(root, item, reserved);
+            Assert(third.Path.EndsWith("same (2).jpg"), "应继续避让多个预留路径：" + third.Path);
+        });
+
         Test("时间字段优先级与默认文件名", () =>
         {
             var it = new AlbumItem { Datetaken = 0, CreateTime = 123, UploadTime = 456 };

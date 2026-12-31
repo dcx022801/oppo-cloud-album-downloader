@@ -193,6 +193,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly HashSet<DownloadTaskViewModel> _running = new();
     private readonly CancellationTokenSource _lifetimeCts = new();
     private CancellationTokenSource? _loadAllCts;
+    private readonly object _pathGate = new();
+    private readonly Dictionary<string, DownloadTaskViewModel> _pathOwners = new(StringComparer.OrdinalIgnoreCase);
 
     private SourceOption? _currentSource;
     private AlbumItemViewModel? _anchor;
@@ -852,12 +854,24 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         var ct = _lifetimeCts.Token;
         int maxAttempts = 1 + Math.Max(0, _settings.Settings.MaxRetries);
         bool done = false;
+        string? reservedPath = null;
         try
         {
-            // 接管的任务已经有落盘路径和 gid，不能再按“文件已存在”另起一个文件名。
-            if (string.IsNullOrEmpty(task.Gid) || string.IsNullOrEmpty(task.FinalPath))
+            // 接管正在运行的任务时必须沿用它的路径；其余任务（含失败后重试）重新预留唯一路径。
+            if (!string.IsNullOrEmpty(task.Gid) && !string.IsNullOrEmpty(task.FinalPath))
             {
-                var pick = await Task.Run(() => PathService.ChooseTargetPath(DownloadRoot, model), ct);
+                if (!TryReserveExistingPath(task, task.FinalPath))
+                    throw new InvalidOperationException("目标路径已被其他任务占用");
+                reservedPath = task.FinalPath;
+            }
+            else
+            {
+                task.Gid = "";
+                task.FinalPath = "";
+                task.Dir = "";
+                task.OutFileName = "";
+                var pick = await Task.Run(() => ReserveTargetPath(task), ct);
+                reservedPath = pick.AlreadyComplete ? null : pick.Path;
                 task.FinalPath = pick.Path;
                 task.Dir = Path.GetDirectoryName(pick.Path) ?? DownloadRoot;
                 task.OutFileName = Path.GetFileName(pick.Path);
@@ -929,22 +943,51 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                         {
                             var finalPath = task.FinalPath;
                             var expectedSize = model.FileSize;
-                            var sizeOk = await Task.Run(() =>
+                            long actualSize = -1;
+                            // SMB 元数据可能比 aria2 完成通知晚一点刷新，短暂重查避免误判并误删。
+                            for (int check = 0; check < 4; check++)
                             {
-                                try { return File.Exists(finalPath) && new FileInfo(finalPath).Length == expectedSize; }
-                                catch { return false; }
-                            }, ct);
-                            if (sizeOk)
+                                actualSize = await Task.Run(() =>
+                                {
+                                    try
+                                    {
+                                        var fi = new FileInfo(finalPath);
+                                        return fi.Exists ? fi.Length : -1;
+                                    }
+                                    catch { return -1; }
+                                }, ct);
+                                if (actualSize == expectedSize) break;
+                                await Task.Delay(300, ct);
+                            }
+                            if (actualSize == expectedSize)
                             {
                                 MarkCompleted(task, finalPath);
                                 done = true;
                                 break;
                             }
-                            throw new IOException("下载完成但文件大小与云端不一致");
+                            throw new DownloadAttemptException(
+                                $"下载完成但本地文件大小与云端不一致（云端 {expectedSize} 字节，本地 {(actualSize < 0 ? "文件不存在" : actualSize + " 字节")}）",
+                                $"大小校验失败：云端={expectedSize} 本地={actualSize}",
+                                0, 0);
                         }
                         else if (st.Status is "error" or "removed")
                         {
-                            throw new IOException("aria2 下载中断（错误码 " + st.ErrorCode + "）");
+                            var httpStatus = ExtractHttpStatus(st.ErrorMessage);
+                            var cause = st.ErrorCode switch
+                            {
+                                2 => "连接超时",
+                                6 => "网络连接失败",
+                                9 => "磁盘空间不足",
+                                13 => "目标文件已存在",
+                                22 when httpStatus == 403 => "HTTP 403，下载地址被拒绝",
+                                22 => "HTTP 响应错误",
+                                24 => "HTTP 认证失败",
+                                _ => "下载中断",
+                            };
+                            throw new DownloadAttemptException(
+                                $"aria2 下载中断（错误码 {st.ErrorCode}：{cause}）",
+                                $"aria2 错误：code={st.ErrorCode} http={httpStatus} completed={st.CompletedLength} total={st.TotalLength}",
+                                st.ErrorCode, httpStatus);
                         }
                         // 进度变化不重建 1 万多条可见列表；只有状态变了才刷新标签。
                         if (task.State != before) NotifyStateChanged();
@@ -963,10 +1006,25 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 }
                 catch (Exception ex)
                 {
-                    Logger.Info("下载尝试失败（第 " + (attempt + 1) + " 次）：" + ex.GetType().Name);
-                    task.ErrorMessage = ex is ApiException ae ? ae.Message : "下载失败";
+                    var detail = ex is DownloadAttemptException de ? de.LogDetail : ex.GetType().Name;
+                    Logger.Info("下载尝试失败（第 " + (attempt + 1) + " 次）：" + detail);
+                    // 媒体直链返回 401/403 时，旧逻辑会反复用同一份缓存签名重试；这里强制续期并重新签名。
+                    if (ex is DownloadAttemptException dx && dx.HttpStatus is 401 or 403)
+                    {
+                        try
+                        {
+                            await _api.RefreshDownloadAuthAsync(ct);
+                            Logger.Info("下载签名已刷新");
+                        }
+                        catch (Exception rex) when (rex is not OperationCanceledException)
+                        {
+                            Logger.Info("刷新下载签名失败：" + rex.GetType().Name);
+                        }
+                    }
+                    task.ErrorMessage = DescribeError(ex);
                     await StopAndCleanupAsync(task);
-                    if (attempt < maxAttempts - 1) await Task.Delay(1200 + attempt * 500, ct);
+                    if (attempt < maxAttempts - 1)
+                        await Task.Delay(TimeSpan.FromSeconds(Math.Min(20, 2 + attempt * 2)), ct);
                 }
             }
             if (!done) Fail(task, task.ErrorMessage ?? "下载失败");
@@ -984,12 +1042,83 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         catch (Exception ex)
         {
             await StopAndCleanupAsync(task);
-            Fail(task, ex is ApiException ae ? ae.Message : "下载失败");
+            Fail(task, DescribeError(ex));
         }
         finally
         {
+            ReleasePath(task, reservedPath);
             _running.Remove(task);
             Pump();
+        }
+    }
+
+    private TargetPathResult ReserveTargetPath(DownloadTaskViewModel task)
+    {
+        lock (_pathGate)
+        {
+            var reserved = new HashSet<string>(_pathOwners.Keys, StringComparer.OrdinalIgnoreCase);
+            var pick = PathService.ChooseTargetPath(DownloadRoot, task.Item.Model, reserved);
+            if (!pick.AlreadyComplete) _pathOwners[pick.Path] = task;
+            return pick;
+        }
+    }
+
+    private bool TryReserveExistingPath(DownloadTaskViewModel task, string path)
+    {
+        lock (_pathGate)
+        {
+            if (_pathOwners.TryGetValue(path, out var owner)) return ReferenceEquals(owner, task);
+            _pathOwners[path] = task;
+            return true;
+        }
+    }
+
+    private bool OwnsPath(DownloadTaskViewModel task, string path)
+    {
+        lock (_pathGate)
+            return _pathOwners.TryGetValue(path, out var owner) && ReferenceEquals(owner, task);
+    }
+
+    private void ReleasePath(DownloadTaskViewModel task, string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        lock (_pathGate)
+        {
+            if (_pathOwners.TryGetValue(path, out var owner) && ReferenceEquals(owner, task))
+                _pathOwners.Remove(path);
+        }
+    }
+
+    private static int ExtractHttpStatus(string? message)
+    {
+        if (string.IsNullOrEmpty(message)) return 0;
+        const string key = "status=";
+        var pos = message.LastIndexOf(key, StringComparison.OrdinalIgnoreCase);
+        if (pos < 0) return 0;
+        pos += key.Length;
+        var start = pos;
+        while (pos < message.Length && char.IsDigit(message[pos])) pos++;
+        return int.TryParse(message.AsSpan(start, pos - start), out var code) ? code : 0;
+    }
+
+    private static string DescribeError(Exception ex) => ex switch
+    {
+        ApiException ae => ae.Message,
+        DownloadAttemptException dx => dx.Message,
+        OperationCanceledException => "已取消",
+        _ => "下载失败（" + ex.GetType().Name + "）",
+    };
+
+    /// <summary>下载失败原因；日志只记录错误码与长度，不记录 URL、Cookie 或文件名。</summary>
+    private sealed class DownloadAttemptException : Exception
+    {
+        public string LogDetail { get; }
+        public int HttpStatus { get; }
+
+        public DownloadAttemptException(string message, string logDetail, int ariaCode, int httpStatus) : base(message)
+        {
+            LogDetail = logDetail;
+            HttpStatus = httpStatus;
         }
     }
 
@@ -1004,19 +1133,39 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         catch { }
         await Task.Delay(150);
         var path = task.FinalPath;
-        await Task.Run(() =>
+        if (string.IsNullOrEmpty(path)) return;
+        if (!OwnsPath(task, path))
         {
-            try
+            Logger.Info("跳过清理：目标路径不属于当前任务");
+            return;
+        }
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            var result = await Task.Run(() =>
             {
-                if (string.IsNullOrEmpty(path)) return;
-                if (File.Exists(path)) File.Delete(path);
-                if (File.Exists(path + ".aria2")) File.Delete(path + ".aria2");
-            }
-            catch (Exception ex)
+                try
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                    if (File.Exists(path + ".aria2")) File.Delete(path + ".aria2");
+                    return (Done: true, Retry: false, Error: (Exception?)null);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return (Done: false, Retry: true, Error: ex);
+                }
+                catch (Exception ex)
+                {
+                    return (Done: false, Retry: false, Error: ex);
+                }
+            });
+            if (result.Done) return;
+            if (!result.Retry || attempt == 5)
             {
-                Logger.Info("清理未完成文件失败：" + ex.GetType().Name);
+                Logger.Info("清理未完成文件失败：" + result.Error?.GetType().Name);
+                return;
             }
-        });
+            await Task.Delay(250 * (attempt + 1));
+        }
     }
 
     private void MarkCompleted(DownloadTaskViewModel task, string path)
