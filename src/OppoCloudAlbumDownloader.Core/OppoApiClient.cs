@@ -178,6 +178,7 @@ public sealed class OppoApiClient : IDisposable
             if (string.IsNullOrEmpty(tok))
             {
                 _lastRefreshFailureUtc = DateTime.UtcNow;
+                Logger.Info("登录态自动刷新失败：无令牌");
                 return false;
             }
             var body = JsonSerializer.Serialize(new Dictionary<string, object?>
@@ -199,6 +200,7 @@ public sealed class OppoApiClient : IDisposable
             if (!resp.IsSuccessStatusCode)
             {
                 _lastRefreshFailureUtc = DateTime.UtcNow;
+                Logger.Info("登录态自动刷新失败：HTTP " + (int)resp.StatusCode);
                 return false;
             }
             var text = await resp.Content.ReadAsStringAsync(ct);
@@ -213,6 +215,7 @@ public sealed class OppoApiClient : IDisposable
             if (code != 200)
             {
                 _lastRefreshFailureUtc = DateTime.UtcNow;
+                Logger.Info("登录态自动刷新失败：code " + code);
                 return false;
             }
             if (resp.Headers.TryGetValues("Set-Cookie", out var setCookies))

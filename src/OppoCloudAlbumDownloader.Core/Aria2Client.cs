@@ -50,6 +50,37 @@ public sealed class Aria2Client : IAsyncDisposable
         return port;
     }
 
+    /// <summary>接管已经在跑的 aria2，不再另起进程。进程退出后 IsRunning 变为 false。</summary>
+    public void Adopt(int port, string secret, int processId)
+    {
+        _port = port;
+        _secret = secret;
+        try { _process = Process.GetProcessById(processId); }
+        catch { _process = null; }
+        _rpc?.Dispose();
+        _rpc = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(25) };
+    }
+
+    /// <summary>探测失败时松开接管，不关闭对方进程，以便另起一个 aria2。</summary>
+    public void ReleaseAdopted()
+    {
+        try { _rpc?.Dispose(); } catch { }
+        _rpc = null;
+        _process = null;
+        _secret = "";
+        _port = 0;
+    }
+
+    public async Task<bool> ProbeAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            await RpcAsync("aria2.getVersion", Array.Empty<object>(), ct);
+            return true;
+        }
+        catch { return false; }
+    }
+
     public async Task StartAsync(string aria2Exe, string downloadRoot, int maxConcurrent, CancellationToken ct = default)
     {
         if (IsRunning) return;

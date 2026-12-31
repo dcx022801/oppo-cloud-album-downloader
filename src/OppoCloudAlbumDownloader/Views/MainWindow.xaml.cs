@@ -19,11 +19,15 @@ public partial class MainWindow : Window
     private bool _suppressFilter;
     private bool _tasksVisible;
     private bool _shutdownStarted;
+    private readonly RuntimeHandoff? _handoff;
 
-    public MainWindow(SettingsService settings, OppoSession session, string root)
+    public MainWindow(SettingsService settings, OppoSession session, string root, RuntimeHandoff? handoff = null)
     {
         InitializeComponent();
+        var v = typeof(MainWindow).Assembly.GetName().Version;
+        if (v != null) Title = "OPPO 云相册下载器 " + v.ToString(3);
         _settings = settings;
+        _handoff = handoff;
         _vm = new MainViewModel(settings, session, root);
         DataContext = _vm;
         RootPathText.Text = root;
@@ -31,18 +35,34 @@ public partial class MainWindow : Window
         _vm.SelectionChanged += UpdateSelectionUi;
         _vm.StateChanged += UpdateTaskUi;
         _vm.ProgressChanged += OnProgressChanged;
+        _vm.LoginExpired += OnLoginExpired;
         Loaded += MainWindow_Loaded;
     }
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
+        if (_handoff != null)
+        {
+            try
+            {
+                await _vm.AdoptAndRestoreAsync(_handoff);
+                Directory.CreateDirectory(AppPaths.AppDataDir);
+                File.WriteAllText(RuntimeHandoff.ReadyPath, "ok");
+                try { if (File.Exists(RuntimeHandoff.DefaultPath)) File.Delete(RuntimeHandoff.DefaultPath); } catch { }
+            }
+            catch (Exception ex)
+            {
+                HandleError(ex);
+            }
+        }
         try
         {
-            await _vm.InitializeAsync();
+            await _vm.InitializeAsync(_handoff != null);
         }
         catch (Exception ex)
         {
             HandleError(ex);
+            UpdateTaskUi();
             return;
         }
         _suppressSource = true;
@@ -60,6 +80,21 @@ public partial class MainWindow : Window
         }
         UpdateSelectionUi();
         UpdateTaskUi();
+    }
+
+    private void OnLoginExpired()
+    {
+        var r = MessageBox.Show(this, "登录状态已失效，下载已暂停。是否现在重新登录？登录成功后会自动继续。", "OPPO 云相册下载器", MessageBoxButton.YesNo, MessageBoxImage.Question);
+        if (r != MessageBoxResult.Yes)
+        {
+            _vm.StatusMessage = "登录未更新。下载保持暂停。";
+            return;
+        }
+        var lw = new LoginWindow { Owner = this };
+        if (lw.ShowDialog() == true && lw.Session != null)
+            _vm.ReplaceSession(lw.Session);
+        else
+            _vm.StatusMessage = "登录未完成。下载保持暂停。";
     }
 
     private void HandleError(Exception ex)
@@ -152,6 +187,39 @@ public partial class MainWindow : Window
         UpdateTaskUi();
     }
 
+    private async void PauseAll_Click(object sender, RoutedEventArgs e)
+    {
+        try { await _vm.PauseAllAsync(); }
+        catch (Exception ex) { HandleError(ex); }
+        UpdateTaskUi();
+    }
+
+    private async void ResumeAll_Click(object sender, RoutedEventArgs e)
+    {
+        try { await _vm.ResumeAllAsync(); }
+        catch (Exception ex) { HandleError(ex); }
+        UpdateTaskUi();
+    }
+
+    private void RetryAll_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.RetryAllFailed();
+        UpdateTaskUi();
+    }
+
+    private void CancelAll_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.CancelAll();
+        UpdateTaskUi();
+    }
+
+    private async void PauseDownloads_Click(object sender, RoutedEventArgs e)
+    {
+        try { await _vm.SetDownloadsPausedAsync(!_vm.DownloadsPaused); }
+        catch (Exception ex) { HandleError(ex); }
+        UpdateTaskUi();
+    }
+
     private async void LoadMore_Click(object sender, RoutedEventArgs e)
     {
         try { await _vm.LoadMoreAsync(); }
@@ -212,14 +280,18 @@ public partial class MainWindow : Window
         var completed = _vm.Tasks.Count(t => t.State == DownloadState.Completed);
         var downloading = _vm.Tasks.Count(t => t.State is DownloadState.Downloading or DownloadState.Paused);
         var failed = _vm.Tasks.Count(t => t.State == DownloadState.Failed);
-        var active = _vm.Tasks.Count(t => t.State is DownloadState.Queued or DownloadState.Downloading or DownloadState.Paused);
         var unfinished = total - completed;
+        var queued = unfinished - downloading - failed;
         CompletedTab.Content = $"已完成 {completed}";
         UnfinishedTab.Content = $"未完成 {unfinished}";
         DownloadingTab.Content = $"下载中 {downloading}";
         FailedTab.Content = $"下载失败 {failed}";
-        TasksButton.Content = active > 0 ? $"下载任务 ({active})" : "下载任务";
-        TaskSummaryText.Text = total == 0 ? "" : $"活动 {active} · 已完成 {completed} · 失败 {failed}";
+        // 按钮数字必须和「未完成」相同。以前用活动数，少算了失败，所以对不上。
+        TasksButton.Content = unfinished > 0 ? $"下载任务 ({unfinished})" : "下载任务";
+        PauseDownloadsButton.Content = _vm.DownloadsPaused ? "继续下载" : "暂停下载";
+        TaskSummaryText.Text = total == 0
+            ? ""
+            : $"未完成 {unfinished} = 排队 {queued} + 下载中 {downloading} + 失败 {failed} · 已完成 {completed}";
     }
 
     private void TaskTab_Checked(object sender, RoutedEventArgs e)

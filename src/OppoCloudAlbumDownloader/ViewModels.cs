@@ -130,21 +130,21 @@ public sealed class DownloadTaskViewModel : INotifyPropertyChanged
     public DownloadState State
     {
         get => _state;
-        set { _state = value; NotifyAll(); }
+        set { if (_state == value) return; _state = value; NotifyAll(); }
     }
 
     private double _progress;
     public double Progress
     {
         get => _progress;
-        set { _progress = value; NotifyAll(); }
+        set { if (Math.Abs(_progress - value) <= 0.0001) return; _progress = value; NotifyAll(); }
     }
 
     private long _speed;
     public long Speed
     {
         get => _speed;
-        set { _speed = value; NotifyAll(); }
+        set { if (_speed == value) return; _speed = value; NotifyAll(); }
     }
 
     private string? _errorMessage;
@@ -183,6 +183,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly OppoApiClient _api;
     private readonly IndexStore _index = new();
     private readonly Aria2Client _aria2 = new();
+    private readonly SemaphoreSlim _aria2StartGate = new(1, 1);
     private readonly Dictionary<string, AlbumItemViewModel> _itemsById = new(StringComparer.Ordinal);
     private readonly List<AlbumItemViewModel> _currentSourceItems = new();
     private readonly List<AlbumItemViewModel> _displayOrder = new();
@@ -206,6 +207,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string _busyText = "";
     private string _statusMessage = "就绪";
     private int _loginRefreshStarted;
+    private bool _downloadsPaused;
 
     public string DownloadRoot { get; }
     public ObservableCollection<SourceOption> Sources { get; } = new();
@@ -215,6 +217,26 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         _api.Session.ReplaceAll(session.Cookies);
         _api.ClearAuth();
+        _downloadsPaused = false;
+        Interlocked.Exchange(ref _loginPromptPosted, 0);
+        StatusMessage = "已重新登录，继续下载。";
+        NotifyStateChanged();
+        Pump();
+    }
+
+    public event Action? LoginExpired;
+    private int _loginPromptPosted;
+    private readonly SynchronizationContext? _uiContext = SynchronizationContext.Current;
+
+    /// <summary>登录失效时暂停队列，只通知界面一次。不把后续文件记为失败。</summary>
+    public void PauseForExpiredLogin()
+    {
+        _downloadsPaused = true;
+        StatusMessage = "登录状态已失效，请重新登录。下载已暂停，登录后会自动继续。";
+        NotifyStateChanged();
+        if (Interlocked.Exchange(ref _loginPromptPosted, 1) != 0) return;
+        if (_uiContext == null) LoginExpired?.Invoke();
+        else _uiContext.Post(_ => LoginExpired?.Invoke(), null);
     }
     public ObservableCollection<DayRowViewModel> Rows { get; } = new();
     public ObservableCollection<DownloadTaskViewModel> Tasks { get; } = new();
@@ -268,10 +290,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     // ---------------- 初始化与来源 ----------------
 
-    public async Task InitializeAsync()
+    public async Task InitializeAsync(bool keepIncompleteFiles = false)
     {
         _index.Load();
-        CleanupIncompleteFromIndex();
+        // 接管正在下载的进程时，未完成文件正由 aria2 写入，不能按“上次会话残留”删除。
+        if (!keepIncompleteFiles) CleanupIncompleteFromIndex();
         var devices = await _api.GetDevicesAsync(_lifetimeCts.Token);
         // 登录态自动续期：进入主界面后先刷新一次，之后每 3 分钟调用 /ucweb/token/v1/refresh；
         // 各接口遇到 401/403 时也会在 OppoApiClient 内部再刷新并重试一次。
@@ -305,18 +328,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private async Task LoginRefreshLoopAsync()
     {
         var ct = _lifetimeCts.Token;
-        try
+        while (!ct.IsCancellationRequested)
         {
-            while (!ct.IsCancellationRequested)
+            try
             {
-                await Task.Delay(TimeSpan.FromMinutes(3), ct);
-                await _api.RefreshLoginAsync(ct);
+                var ok = await _api.RefreshLoginAsync(ct, force: true).ConfigureAwait(false);
+                await Task.Delay(ok ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
             }
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            Logger.Info("登录态自动刷新循环异常：" + ex.GetType().Name);
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                Logger.Info("登录态自动刷新循环异常：" + ex.GetType().Name);
+                try { await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
         }
     }
 
@@ -653,9 +678,63 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public async Task StartAria2Async()
     {
-        var exe = Aria2Client.FindExecutable();
-        if (exe == null) throw new ApiException("未找到内置 aria2c.exe，请重新解压完整的发行包。");
-        await _aria2.StartAsync(exe, DownloadRoot, _settings.Settings.MaxConcurrentDownloads, _lifetimeCts.Token);
+        await _aria2StartGate.WaitAsync();
+        try
+        {
+            if (_aria2.IsRunning) return;
+            var exe = Aria2Client.FindExecutable();
+            if (exe == null) throw new ApiException("未找到内置 aria2c.exe，请重新解压完整的发行包。");
+            await _aria2.StartAsync(exe, DownloadRoot, _settings.Settings.MaxConcurrentDownloads, _lifetimeCts.Token);
+        }
+        finally { _aria2StartGate.Release(); }
+    }
+
+    /// <summary>接管旧进程留下的 aria2 和下载队列。已有 gid 的任务继续轮询，不重新添加。</summary>
+    public async Task AdoptAndRestoreAsync(RuntimeHandoff handoff)
+    {
+        if (handoff.Aria2Port > 0 && !string.IsNullOrEmpty(handoff.Aria2Secret))
+            _aria2.Adopt(handoff.Aria2Port, handoff.Aria2Secret, handoff.Aria2Pid);
+        var alive = _aria2.IsRunning && await _aria2.ProbeAsync(_lifetimeCts.Token);
+        if (!alive) _aria2.ReleaseAdopted();
+        var resume = new List<DownloadTaskViewModel>();
+        foreach (var snap in handoff.Tasks.Where(t => !string.Equals(t.State, nameof(DownloadState.Completed), StringComparison.Ordinal))
+                     .Concat(handoff.Tasks.Where(t => string.Equals(t.State, nameof(DownloadState.Completed), StringComparison.Ordinal))))
+        {
+            if (!Enum.TryParse<DownloadState>(snap.State, out var state)) state = DownloadState.Queued;
+            var item = new AlbumItemViewModel(snap.Item ?? new AlbumItem())
+            {
+                State = state == DownloadState.Downloading && string.IsNullOrEmpty(snap.Gid) ? DownloadState.Queued : state,
+                Progress = snap.Progress,
+            };
+            var task = new DownloadTaskViewModel(item)
+            {
+                Gid = alive ? snap.Gid : "",
+                Dir = snap.Dir,
+                OutFileName = snap.OutFileName,
+                FinalPath = snap.FinalPath,
+                DeviceId = snap.DeviceId,
+                ModeType = string.IsNullOrEmpty(snap.ModeType) ? "sync" : snap.ModeType,
+                Attempt = snap.Attempt,
+                State = item.State,
+                Progress = snap.Progress,
+            };
+            Tasks.Add(task);
+            if (task.State == DownloadState.Completed) continue;
+            if (task.State == DownloadState.Failed) continue;
+            if (!string.IsNullOrEmpty(task.Gid))
+            {
+                _running.Add(task);
+                resume.Add(task);
+            }
+            else _queue.Enqueue(task);
+        }
+        RefreshVisibleTasks();
+        StateChanged?.Invoke();
+        foreach (var task in resume) _ = RunTaskAsync(task);
+        if (!alive) await StartAria2Async();
+        Pump();
+        StatusMessage = $"已接管下载队列：{Tasks.Count} 项";
+        Logger.Info("已接管现有下载队列，项数 " + Tasks.Count);
     }
 
     // ---------------- 任务面板标签与自动排序 ----------------
@@ -679,22 +758,57 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         };
     }
 
-    /// <summary>增量同步可见任务，避免进度轮询时清空重建列表导致闪烁。</summary>
+    /// <summary>增量同步可见任务。顺序没变时只比较引用，避免对上万条任务做整表查找。</summary>
     private void RefreshVisibleTasks()
     {
-        var desired = Tasks.Where(MatchesTaskFilter).ToList();
-        for (int i = VisibleTasks.Count - 1; i >= 0; i--)
+        var desired = new List<DownloadTaskViewModel>();
+        foreach (var task in Tasks)
+            if (MatchesTaskFilter(task)) desired.Add(task);
+
+        if (desired.Count == VisibleTasks.Count)
         {
-            if (!desired.Contains(VisibleTasks[i])) VisibleTasks.RemoveAt(i);
+            var same = true;
+            for (int i = 0; i < desired.Count; i++)
+            {
+                if (!ReferenceEquals(desired[i], VisibleTasks[i])) { same = false; break; }
+            }
+            if (same) return;
         }
+
+        var keep = new HashSet<DownloadTaskViewModel>(desired);
+        int removeCount = 0;
+        for (int i = 0; i < VisibleTasks.Count; i++)
+            if (!keep.Contains(VisibleTasks[i])) removeCount++;
+        // 一次取消上万条时，逐条删除会把界面再次卡死。变化大就整表替换一次。
+        if (removeCount > 32 || desired.Count > VisibleTasks.Count + 32)
+        {
+            VisibleTasks.Clear();
+            foreach (var task in desired) VisibleTasks.Add(task);
+            return;
+        }
+        for (int i = VisibleTasks.Count - 1; i >= 0; i--)
+            if (!keep.Contains(VisibleTasks[i])) VisibleTasks.RemoveAt(i);
+
         for (int i = 0; i < desired.Count; i++)
         {
             var task = desired[i];
             if (i < VisibleTasks.Count && ReferenceEquals(VisibleTasks[i], task)) continue;
-            int old = VisibleTasks.IndexOf(task);
+            int old = -1;
+            for (int j = 0; j < VisibleTasks.Count; j++)
+            {
+                if (ReferenceEquals(VisibleTasks[j], task)) { old = j; break; }
+            }
             if (old >= 0) VisibleTasks.Move(old, i);
             else VisibleTasks.Insert(i, task);
         }
+    }
+
+    /// <summary>只更新这一条任务的进度和速度，不重建可见列表，也不刷新标签计数。</summary>
+    public void NoteTaskProgress(DownloadTaskViewModel task, double progress, long speed)
+    {
+        task.Progress = progress;
+        task.Speed = speed;
+        task.Item.Progress = progress;
     }
 
     /// <summary>已完成任务自动移到任务列表最后。</summary>
@@ -737,13 +851,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             Tasks.Add(task);
             _queue.Enqueue(task);
         }
-        StatusMessage = $"已加入下载队列：{selected.Count} 项";
+        StatusMessage = _downloadsPaused
+            ? $"已加入下载队列：{selected.Count} 项（下载已暂停，不会立即开始）"
+            : $"已加入下载队列：{selected.Count} 项";
         NotifyStateChanged();
         Pump();
     }
 
     private void Pump()
     {
+        if (_downloadsPaused) return;
         while (_queue.Count > 0 && _running.Count < Math.Clamp(_settings.Settings.MaxConcurrentDownloads, 1, 8))
         {
             var task = _queue.Dequeue();
@@ -771,47 +888,59 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         bool done = false;
         try
         {
-            var pick = PathService.ChooseTargetPath(DownloadRoot, model);
-            task.FinalPath = pick.Path;
-            task.Dir = Path.GetDirectoryName(pick.Path) ?? DownloadRoot;
-            task.OutFileName = Path.GetFileName(pick.Path);
-            if (pick.AlreadyComplete)
+            // 接管的任务已经有落盘路径和 gid，不能再按“文件已存在”另起一个文件名。
+            if (string.IsNullOrEmpty(task.Gid) || string.IsNullOrEmpty(task.FinalPath))
             {
-                MarkCompleted(task, pick.Path);
-                return;
+                var pick = await Task.Run(() => PathService.ChooseTargetPath(DownloadRoot, model), ct);
+                task.FinalPath = pick.Path;
+                task.Dir = Path.GetDirectoryName(pick.Path) ?? DownloadRoot;
+                task.OutFileName = Path.GetFileName(pick.Path);
+                if (pick.AlreadyComplete)
+                {
+                    MarkCompleted(task, pick.Path);
+                    return;
+                }
+                await Task.Run(() => Directory.CreateDirectory(task.Dir), ct);
             }
-            Directory.CreateDirectory(task.Dir);
             for (int attempt = 0; attempt < maxAttempts && !done; attempt++)
             {
                 task.Attempt = attempt + 1;
                 try
                 {
-                    item.State = DownloadState.Downloading;
-                    item.Progress = 0;
-                    item.ErrorMessage = null;
-                    task.State = DownloadState.Downloading;
-                    task.Progress = 0;
-                    task.Speed = 0;
-                    task.ErrorMessage = null;
-                    task.NotifyAll();
-                    item.Notify();
-                    NotifyStateChanged();
-
-                    var url = await _api.ResolveDownloadUrlAsync(model, task.ModeType, task.DeviceId, ct);
-                    task.Gid = await _aria2.AddUriAsync(url, task.OutFileName, task.Dir, ct);
+                    if (string.IsNullOrEmpty(task.Gid))
+                    {
+                        item.State = DownloadState.Downloading;
+                        item.Progress = 0;
+                        item.ErrorMessage = null;
+                        task.State = DownloadState.Downloading;
+                        task.Progress = 0;
+                        task.Speed = 0;
+                        task.ErrorMessage = null;
+                        task.NotifyAll();
+                        item.Notify();
+                        NotifyStateChanged();
+                        await WaitIfPausedAsync(ct);
+                        var url = await _api.ResolveDownloadUrlAsync(model, task.ModeType, task.DeviceId, ct);
+                        await WaitIfPausedAsync(ct);
+                        if (!_aria2.IsRunning) await StartAria2Async();
+                        task.Gid = await _aria2.AddUriAsync(url, task.OutFileName, task.Dir, ct);
+                    }
                     while (true)
                     {
                         await Task.Delay(450, ct);
                         if (task.CancelRequested) throw new OperationCanceledException();
                         Aria2Status st;
                         try { st = await _aria2.TellStatusAsync(task.Gid, ct); }
-                        catch (ApiException) { continue; }
-                        if (st.TotalLength > 0)
+                        catch (ApiException)
                         {
-                            task.Progress = Math.Clamp((double)st.CompletedLength / st.TotalLength, 0, 1);
-                            item.Progress = task.Progress;
+                            if (!_aria2.IsRunning) throw new IOException("aria2 已退出");
+                            continue;
                         }
-                        task.Speed = st.DownloadSpeed;
+                        var progress = st.TotalLength > 0
+                            ? Math.Clamp((double)st.CompletedLength / st.TotalLength, 0, 1)
+                            : task.Progress;
+                        NoteTaskProgress(task, progress, st.DownloadSpeed);
+                        var before = task.State;
                         if (st.Status == "paused")
                         {
                             task.State = DownloadState.Paused;
@@ -819,14 +948,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                         }
                         else if (st.Status is "active" or "waiting")
                         {
-                            task.State = DownloadState.Downloading;
-                            item.State = DownloadState.Downloading;
+                            if (_downloadsPaused)
+                            {
+                                task.State = DownloadState.Paused;
+                                item.State = DownloadState.Paused;
+                            }
+                            else
+                            {
+                                task.State = DownloadState.Downloading;
+                                item.State = DownloadState.Downloading;
+                            }
                         }
                         else if (st.Status == "complete")
                         {
-                            if (File.Exists(task.FinalPath) && new FileInfo(task.FinalPath).Length == model.FileSize)
+                            var finalPath = task.FinalPath;
+                            var expectedSize = model.FileSize;
+                            var sizeOk = await Task.Run(() =>
                             {
-                                MarkCompleted(task, task.FinalPath);
+                                try { return File.Exists(finalPath) && new FileInfo(finalPath).Length == expectedSize; }
+                                catch { return false; }
+                            }, ct);
+                            if (sizeOk)
+                            {
+                                MarkCompleted(task, finalPath);
                                 done = true;
                                 break;
                             }
@@ -836,12 +980,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                         {
                             throw new IOException("aria2 下载中断（错误码 " + st.ErrorCode + "）");
                         }
-                        task.NotifyAll();
-                        item.Notify();
-                        NotifyStateChanged();
+                        // 进度变化不重建 1 万多条可见列表；只有状态变了才刷新标签。
+                        if (task.State != before) NotifyStateChanged();
                     }
                 }
                 catch (OperationCanceledException) { throw; }
+                catch (Exception ex) when (IsLoginExpired(ex))
+                {
+                    Logger.Info("下载因登录失效暂停，不计入失败次数");
+                    task.ErrorMessage = "登录状态已失效，等待重新登录";
+                    task.State = DownloadState.Paused;
+                    item.State = DownloadState.Paused;
+                    PauseForExpiredLogin();
+                    await WaitIfPausedAsync(ct);
+                    attempt--;
+                }
                 catch (Exception ex)
                 {
                     Logger.Info("下载尝试失败（第 " + (attempt + 1) + " 次）：" + ex.GetType().Name);
@@ -880,21 +1033,24 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             if (!string.IsNullOrEmpty(task.Gid))
                 await _aria2.ForceRemoveAsync(task.Gid, CancellationToken.None);
+            task.Gid = "";
         }
         catch { }
         await Task.Delay(150);
-        try
+        var path = task.FinalPath;
+        await Task.Run(() =>
         {
-            if (!string.IsNullOrEmpty(task.FinalPath))
+            try
             {
-                if (File.Exists(task.FinalPath)) File.Delete(task.FinalPath);
-                if (File.Exists(task.FinalPath + ".aria2")) File.Delete(task.FinalPath + ".aria2");
+                if (string.IsNullOrEmpty(path)) return;
+                if (File.Exists(path)) File.Delete(path);
+                if (File.Exists(path + ".aria2")) File.Delete(path + ".aria2");
             }
-        }
-        catch (Exception ex)
-        {
-            Logger.Info("清理未完成文件失败：" + ex.GetType().Name);
-        }
+            catch (Exception ex)
+            {
+                Logger.Info("清理未完成文件失败：" + ex.GetType().Name);
+            }
+        });
     }
 
     private void MarkCompleted(DownloadTaskViewModel task, string path)
@@ -950,6 +1106,137 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         NotifyStateChanged();
     }
 
+    public bool DownloadsPaused => _downloadsPaused;
+
+    /// <summary>暂停或继续全部下载。暂停后不再开始排队任务，已在下载的交给 aria2 暂停。</summary>
+    public async Task SetDownloadsPausedAsync(bool paused)
+    {
+        _downloadsPaused = paused;
+        if (_aria2.IsRunning)
+        {
+            foreach (var task in _running.ToList())
+            {
+                if (!string.IsNullOrEmpty(task.Gid))
+                {
+                    try
+                    {
+                        if (paused) await _aria2.PauseAsync(task.Gid);
+                        else await _aria2.UnpauseAsync(task.Gid);
+                    }
+                    catch (ApiException) { }
+                }
+                if (paused)
+                {
+                    if (task.State is DownloadState.Downloading or DownloadState.Queued)
+                    {
+                        task.State = DownloadState.Paused;
+                        task.Item.State = DownloadState.Paused;
+                    }
+                }
+                else if (task.State == DownloadState.Paused)
+                {
+                    task.State = DownloadState.Downloading;
+                    task.Item.State = DownloadState.Downloading;
+                }
+            }
+        }
+        StatusMessage = paused ? "已暂停下载。排队任务不会开始。" : "已继续下载。";
+        NotifyStateChanged();
+        if (!paused) Pump();
+    }
+
+    private async Task WaitIfPausedAsync(CancellationToken ct)
+    {
+        while (_downloadsPaused)
+            await Task.Delay(300, ct);
+    }
+
+    private static bool IsLoginExpired(Exception ex) =>
+        ex is ApiException ae && (ae.Code is 401 or 403 || (ae.Message?.Contains("重新登录") ?? false));
+
+    /// <summary>暂停全部：停掉正在下载的，排队的不再开始。</summary>
+    public Task PauseAllAsync() => SetDownloadsPausedAsync(true);
+
+    /// <summary>继续全部：恢复已暂停的，并开始排队任务。</summary>
+    public Task ResumeAllAsync() => SetDownloadsPausedAsync(false);
+
+    /// <summary>重试全部失败任务。只刷新一次列表。</summary>
+    public int RetryAllFailed()
+    {
+        var failed = new List<DownloadTaskViewModel>();
+        foreach (var task in Tasks)
+        {
+            if (task.State != DownloadState.Failed) continue;
+            if (_running.Contains(task) || _queue.Contains(task)) continue;
+            failed.Add(task);
+        }
+        if (failed.Count == 0)
+        {
+            StatusMessage = "没有可重试的失败任务。";
+            return 0;
+        }
+        foreach (var task in failed)
+        {
+            task.CancelRequested = false;
+            task.Attempt = 0;
+            task.Speed = 0;
+            task.ErrorMessage = null;
+            task.Progress = 0;
+            task.State = DownloadState.Queued;
+            task.Item.ErrorMessage = null;
+            task.Item.Progress = 0;
+            task.Item.State = DownloadState.Queued;
+            _queue.Enqueue(task);
+        }
+        StatusMessage = _downloadsPaused
+            ? $"已将 {failed.Count} 项失败任务重新排队（下载已暂停，不会立即开始）。"
+            : $"已将 {failed.Count} 项失败任务重新排队。";
+        NotifyStateChanged();
+        Pump();
+        return failed.Count;
+    }
+
+    /// <summary>取消全部未完成任务。已完成的保留。上万条时只重建一次列表。</summary>
+    public int CancelAll()
+    {
+        var running = _running.ToList();
+        foreach (var task in running) task.CancelRequested = true;
+        _queue.Clear();
+
+        var drop = new HashSet<DownloadTaskViewModel>();
+        foreach (var task in Tasks)
+        {
+            if (task.State == DownloadState.Completed) continue;
+            if (_running.Contains(task)) continue;
+            drop.Add(task);
+        }
+        if (drop.Count == 0 && running.Count == 0)
+        {
+            StatusMessage = "没有可取消的任务。";
+            return 0;
+        }
+        foreach (var task in drop)
+        {
+            task.CancelRequested = true;
+            task.Item.Progress = 0;
+            task.Item.ErrorMessage = null;
+            task.Item.State = DownloadState.NotDownloaded;
+        }
+        if (drop.Count > 0)
+        {
+            var keep = new List<DownloadTaskViewModel>();
+            foreach (var task in Tasks)
+                if (!drop.Contains(task)) keep.Add(task);
+            Tasks.Clear();
+            foreach (var task in keep) Tasks.Add(task);
+        }
+        StatusMessage = running.Count == 0
+            ? $"已取消 {drop.Count} 项。"
+            : $"已取消 {drop.Count} 项。还有 {running.Count} 项正在停止。";
+        NotifyStateChanged();
+        return drop.Count + running.Count;
+    }
+
     public async Task PauseTaskAsync(DownloadTaskViewModel task)
     {
         if (string.IsNullOrEmpty(task.Gid) || !_aria2.IsRunning) return;
@@ -959,6 +1246,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public async Task ResumeTaskAsync(DownloadTaskViewModel task)
     {
+        if (_downloadsPaused)
+        {
+            StatusMessage = "下载已全部暂停。请先点「全部继续」。";
+            return;
+        }
         if (string.IsNullOrEmpty(task.Gid) || !_aria2.IsRunning) return;
         try { await _aria2.UnpauseAsync(task.Gid); }
         catch (ApiException ex) { task.ErrorMessage = ex.Message; task.NotifyAll(); }

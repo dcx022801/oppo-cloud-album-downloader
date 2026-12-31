@@ -4,7 +4,7 @@
         Title="开源声明 / 关于" Width="740" SizeToContent="Height" WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize" ShowInTaskbar="False" Background="#FFFFFF">
     <StackPanel Margin="22">
-        <TextBlock Text="OPPO 云相册下载器 1.0.0" FontSize="18" FontWeight="SemiBold" Foreground="#111827"/>
+        <TextBlock x:Name="VersionText" Text="OPPO 云相册下载器 0.0.5" FontSize="18" FontWeight="SemiBold" Foreground="#111827"/>
         <TextBlock Text="自由软件 · GPL-2.0-or-later · 源代码公开" Foreground="#1677FF" Margin="0,6,0,14"/>
 
         <Border Background="#F8FAFC" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,10">

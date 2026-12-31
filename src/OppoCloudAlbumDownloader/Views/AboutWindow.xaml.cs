@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Navigation;
 
@@ -14,6 +15,8 @@ public partial class AboutWindow : Window
     public AboutWindow()
     {
         InitializeComponent();
+        var v = typeof(AboutWindow).Assembly.GetName().Version;
+        if (v != null) VersionText.Text = "OPPO 云相册下载器 " + v.ToString(3);
     }
 
     private void Hyperlink_RequestNavigate(object sender, RequestNavigateEventArgs e)

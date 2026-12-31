@@ -28,7 +28,7 @@
 2. 启动时确认下载目录（留空 = 系统「下载」文件夹下的 `oppo`；按 Known Folder 解析，本机当前指向 NAS 时也正确）。取消或关闭该窗口会直接退出，不启动 aria2、不排队下载。勾选「不再提示」后以后启动直接使用已保存目录。
 3. 在程序内嵌的官方登录页完成登录（账号、密码、新设备可能出现的手机短信验证码/身份验证都由你本人输入）。**登录完成由你手动确认**：看到相册可用（或按页面提示完成“验证身份”）后，点击登录窗底部「我已完成登录，进入下载器」。程序此时才读取 Cookie 并用一次只读接口校验；通过后进入主界面，未通过会留在登录窗并提示原因（例如需先在页面内完成身份验证）。
 4. 选择来源（同步数据/备份设备的时间线或相册）、类型、拍摄日期，点击缩略图勾选（Shift 连选），或用「全选当前筛选结果」「仅选未下载」。
-5. 点击「下载所选」，右侧会自动打开「下载任务」面板：任务按 **已完成 / 未完成 / 下载中 / 下载失败** 四类标签筛选（默认「未完成」；「未完成」包含所有尚未完成的任务，含下载中与失败）；任务完成时自动排到任务列表最后。可查看进度、暂停/继续、重试、取消或打开所在目录。
+5. 点击「下载所选」，右侧会自动打开「下载任务」面板：任务按 **已完成 / 未完成 / 下载中 / 下载失败** 四类标签筛选（默认「未完成」；「未完成」包含所有尚未完成的任务，含下载中与失败）；任务完成时自动排到任务列表最后。可查看进度、暂停/继续、重试、取消或打开所在目录。「暂停下载」会停掉正在下载的文件，并且不再开始排队任务；按钮变为「继续下载」后恢复。任务面板另有「全部暂停」「全部继续」「全部重试」「全部取消」，一次处理全部任务，已完成的不会被取消。
 
 原件保存规则：`<下载目录>\<拍摄年份>\<拍摄年份-月份>\<原文件名>`（优先 `datetaken`，依次回退 `createTime`、`uploadTime`、`fileModifyTime`、`updateTime`）。Windows 非法文件名字符替换为 `_`，尾随点/空格去除，`CON`/`NUL`/`COM1` 等保留名前加 `_`。已存在且完整（无 `.aria2` 控制文件且大小与云端一致）的同名文件跳过；同名但大小不同/有残留文件时不覆盖，另存为 `原名 (1).扩展名`、`原名 (2)...`。
 
@@ -76,11 +76,11 @@
 # 运行测试
 dotnet run --project tests\OppoCloudAlbumDownloader.Tests\OppoCloudAlbumDownloader.Tests.csproj -c Release
 
-# 构建并打绿色版 ZIP（自包含 win-x64）与 SHA256SUMS.txt
+# 构建并打绿色版 ZIP（自包含 win-x64）
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
-`scripts/build-release.ps1` 会校验 `aria2c.exe` 版本为 1.37.0，执行 `dotnet publish -r win-x64 --self-contained true -p:PublishSingleFile=true`，把主程序、`aria2\`（`aria2c.exe`、`COPYING`、`LICENSE.OpenSSL`）、`LICENSE`、`THIRD-PARTY-NOTICES.md`、`licenses\WebView2-*.txt` 打入 `artifacts\OppoCloudAlbumDownloader-<版本>-win-x64.zip`，并生成 `artifacts\SHA256SUMS.txt`。离线构建时可传入 `-LocalSource .\local-packages`（先用 NuGet 客户端准备 WebView2、.NET 10 win-x64 运行时包与 ILLink 任务包）。
+`scripts/build-release.ps1` 会校验 `aria2c.exe` 版本为 1.37.0，执行 `dotnet publish -r win-x64 --self-contained true -p:PublishSingleFile=true`。发行 ZIP 只含单文件 `OppoCloudAlbumDownloader.exe` 和 `aria2\`（`aria2c.exe`、`COPYING`、`LICENSE.OpenSSL`），不放入文档、图片、说明或其他运行时大文件。本地会生成 `artifacts\SHA256SUMS.txt` 供核对，不上传到 GitHub。离线构建时可传入 `-LocalSource .\local-packages`。
 
 ### 测试说明
 

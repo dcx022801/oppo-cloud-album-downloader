@@ -1,7 +1,7 @@
 ﻿param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
-    [string]$Version = "1.0.0",
+    [string]$Version = "0.0.5",
     [string]$LocalSource = ""
 )
 $ErrorActionPreference = "Stop"
@@ -30,21 +30,15 @@ try {
     $stage = Join-Path $root "artifacts\stage\OppoCloudAlbumDownloader"
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    Get-ChildItem $publish -File | Where-Object { $_.Extension -ne ".pdb" -and $_.Extension -ne ".xml" } | ForEach-Object { Copy-Item $_.FullName $stage -Force }
-    # aria2：显式从 third_party 复制，避免单文件发布把外置 aria2c.exe 打入/遗漏
+    # 发行包只放能单独运行的主程序和 aria2。不带 docs、说明、校验文件和其他运行时大文件。
+    $publishedExe = Join-Path $publish "OppoCloudAlbumDownloader.exe"
+    if (-not (Test-Path $publishedExe)) { throw "未生成单文件主程序。" }
+    Copy-Item $publishedExe (Join-Path $stage "OppoCloudAlbumDownloader.exe") -Force
     New-Item -ItemType Directory -Force -Path (Join-Path $stage "aria2") | Out-Null
     foreach ($name in @("aria2c.exe", "COPYING", "LICENSE.OpenSSL")) {
         $srcFile = Join-Path $root "third_party\aria2\$name"
         if (Test-Path $srcFile) { Copy-Item $srcFile (Join-Path $stage "aria2\$name") -Force }
     }
-    Copy-Item (Join-Path $root "LICENSE") $stage
-    Copy-Item (Join-Path $root "THIRD-PARTY-NOTICES.md") $stage
-    Copy-Item (Join-Path $root "README.md") $stage
-    New-Item -ItemType Directory -Force -Path (Join-Path $stage "docs") | Out-Null
-    Copy-Item (Join-Path $root "docs\research-actual.md") (Join-Path $stage "docs\research-actual.md") -Force
-    New-Item -ItemType Directory -Force -Path (Join-Path $stage "licenses") | Out-Null
-    Copy-Item (Join-Path $root "third_party\webview2\LICENSE.txt") (Join-Path $stage "licenses\WebView2-LICENSE.txt") -Force
-    Copy-Item (Join-Path $root "third_party\webview2\NOTICE.txt") (Join-Path $stage "licenses\WebView2-NOTICE.txt") -Force
 
     $zipName = "OppoCloudAlbumDownloader-$Version-win-x64.zip"
     $zipPath = Join-Path $root "artifacts\$zipName"

@@ -56,6 +56,22 @@ public partial class App : Application
         var settingsService = new SettingsService();
         settingsService.Load();
 
+        var handoffPath = HandoffArg(e.Args);
+        if (handoffPath != null)
+        {
+            var handoff = RuntimeHandoff.Load(handoffPath);
+            var handoffRoot = string.IsNullOrWhiteSpace(handoff.DownloadRoot)
+                ? PathService.ResolveRoot(settingsService.Settings.DownloadRoot)
+                : handoff.DownloadRoot;
+            var session = new OppoSession();
+            session.ReplaceAll(handoff.Cookies);
+            var restored = new MainWindow(settingsService, session, handoffRoot, handoff);
+            MainWindow = restored;
+            ShutdownMode = ShutdownMode.OnMainWindowClose;
+            restored.Show();
+            return;
+        }
+
         // 3) 启动下载目录确认（未启用“不再提示”时）
         string root;
         if (!settingsService.Settings.SkipStartupDirectoryPrompt)
@@ -92,6 +108,13 @@ public partial class App : Application
         MainWindow = main;
         ShutdownMode = ShutdownMode.OnMainWindowClose;
         main.Show();
+    }
+
+    private static string? HandoffArg(string[] args)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i] == "--handoff") return args[i + 1];
+        return null;
     }
 
     private static void ShowWebViewMissing()

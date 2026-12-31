@@ -64,6 +64,7 @@
                             <Button Content="取消选择" Style="{StaticResource ToolButton}" Click="ClearSelection_Click"/>
                             <Button Content="仅选未下载" Style="{StaticResource ToolButton}" Click="SelectUndownloaded_Click"/>
                             <Button x:Name="DownloadButton" Content="下载所选" Style="{StaticResource PrimaryButton}" Click="Download_Click"/>
+                            <Button x:Name="PauseDownloadsButton" Content="暂停下载" Style="{StaticResource ToolButton}" Click="PauseDownloads_Click"/>
                             <Button x:Name="LoadMoreButton" Content="加载更多" Style="{StaticResource ToolButton}" Click="LoadMore_Click" Visibility="Collapsed"/>
                             <Button x:Name="CancelLoadButton" Content="取消加载" Style="{StaticResource ToolButton}" Click="CancelLoad_Click" Visibility="Collapsed"/>
                             <TextBlock x:Name="SelectionText" VerticalAlignment="Center" Margin="14,0,0,0" Foreground="#111827" FontWeight="SemiBold"/>
@@ -144,6 +145,12 @@
                         <Button DockPanel.Dock="Right" Content="关闭" Style="{StaticResource ToolButton}" Click="TasksButton_Click" Margin="0"/>
                         <TextBlock Text="下载任务" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
                     </DockPanel>
+                    <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                        <Button Content="全部暂停" Style="{StaticResource ToolButton}" Click="PauseAll_Click" Margin="0,0,6,0"/>
+                        <Button Content="全部继续" Style="{StaticResource ToolButton}" Click="ResumeAll_Click" Margin="0,0,6,0"/>
+                        <Button Content="全部重试" Style="{StaticResource ToolButton}" Click="RetryAll_Click" Margin="0,0,6,0"/>
+                        <Button Content="全部取消" Style="{StaticResource ToolButton}" Click="CancelAll_Click" Margin="0"/>
+                    </WrapPanel>
                     <UniformGrid DockPanel.Dock="Top" Rows="2" Columns="2" Margin="0,0,0,8">
                         <RadioButton x:Name="CompletedTab" GroupName="TaskFilter" Style="{StaticResource TaskTab}" Content="已完成" Checked="TaskTab_Checked" Margin="0,0,3,3"/>
                         <RadioButton x:Name="UnfinishedTab" GroupName="TaskFilter" Style="{StaticResource TaskTab}" Content="未完成" IsChecked="True" Checked="TaskTab_Checked" Margin="3,0,0,3"/>
