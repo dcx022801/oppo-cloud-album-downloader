@@ -193,8 +193,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly HashSet<DownloadTaskViewModel> _running = new();
     private readonly CancellationTokenSource _lifetimeCts = new();
     private CancellationTokenSource? _loadAllCts;
+    private readonly List<DeviceOption> _devices = new();
     private readonly object _pathGate = new();
     private readonly Dictionary<string, DownloadTaskViewModel> _pathOwners = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _rateGate = new();
+    private DateTime _nextStartUtc = DateTime.MinValue;
+    private DateTime _cooldownUntilUtc = DateTime.MinValue;
+    private int _throttleStrikes;
+    private static readonly TimeSpan DownloadStartInterval = TimeSpan.FromMilliseconds(350);
 
     private SourceOption? _currentSource;
     private AlbumItemViewModel? _anchor;
@@ -294,42 +300,69 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public async Task InitializeAsync(bool keepIncompleteFiles = false)
     {
-        // 索引可能有上万条且下载目录在网络盘上；放到后台线程并批量写盘一次，避免登录后主窗口白屏卡死。
+        // 索引与设备/登录请求并行；索引先只清理未完成记录，Completed 的磁盘复核推迟到条目真正加载时。
         StatusMessage = "正在加载下载索引…";
-        await Task.Run(() =>
+        var indexTask = Task.Run(() =>
         {
             _index.Load();
             // 接管正在下载的进程时，未完成文件正由 aria2 写入，不能按“上次会话残留”删除。
-            if (!keepIncompleteFiles) IndexMaintenance.CleanupIncomplete(_index);
+            if (!keepIncompleteFiles) IndexMaintenance.CleanupIncomplete(_index, verifyCompleted: false);
         }, _lifetimeCts.Token);
-        var devices = await _api.GetDevicesAsync(_lifetimeCts.Token);
-        // 登录态自动续期：进入主界面后先刷新一次，之后每 3 分钟调用 /ucweb/token/v1/refresh；
-        // 各接口遇到 401/403 时也会在 OppoApiClient 内部再刷新并重试一次。
-        await _api.RefreshLoginAsync(_lifetimeCts.Token, force: true);
-        if (Interlocked.Exchange(ref _loginRefreshStarted, 1) == 0) _ = LoginRefreshLoopAsync();
+        List<DeviceOption> devices;
+        try
+        {
+            devices = await _api.GetDevicesAsync(_lifetimeCts.Token);
+            // 登录态自动续期：进入主界面后先刷新一次，之后每 3 分钟调用 /ucweb/token/v1/refresh；
+            // 各接口遇到 401/403 时也会在 OppoApiClient 内部再刷新并重试一次。
+            await _api.RefreshLoginAsync(_lifetimeCts.Token, force: true);
+            if (Interlocked.Exchange(ref _loginRefreshStarted, 1) == 0) _ = LoginRefreshLoopAsync();
+        }
+        finally
+        {
+            await indexTask;
+        }
+        _devices.Clear();
+        _devices.AddRange(devices);
         Sources.Clear();
         foreach (var device in devices)
-        {
             Sources.Add(new SourceOption { Device = device, Album = null, Display = $"{device.DisplayName} · 时间线" });
-            try
+    }
+
+    /// <summary>时间线内容先加载；相册目录随后并行获取并追加到来源列表。</summary>
+    public async Task LoadAlbumSourcesAsync()
+    {
+        var ct = _lifetimeCts.Token;
+        try
+        {
+            var tasks = _devices.Select(async device =>
             {
-                foreach (var album in await LoadAllAlbumsAsync(device, _lifetimeCts.Token))
+                try { return (Device: device, Albums: await LoadAllAlbumsAsync(device, ct)); }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    Logger.Info("加载相册目录失败：" + ex.GetType().Name);
+                    return (Device: device, Albums: new List<AlbumDirItem>());
+                }
+            }).ToList();
+            while (tasks.Count > 0)
+            {
+                var finished = await Task.WhenAny(tasks);
+                tasks.Remove(finished);
+                var result = await finished;
+                foreach (var album in result.Albums)
                 {
                     if (string.IsNullOrEmpty(album.AlbumId)) continue;
                     Sources.Add(new SourceOption
                     {
-                        Device = device,
+                        Device = result.Device,
                         Album = album,
-                        Display = $"{device.DisplayName} · 相册：{album.AlbumName ?? "未命名"}（{album.AlbumCount}）",
+                        Display = $"{result.Device.DisplayName} · 相册：{album.AlbumName ?? "未命名"}（{album.AlbumCount}）",
                     });
                 }
             }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex)
-            {
-                Logger.Info("加载相册目录失败：" + ex.GetType().Name);
-            }
         }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Logger.Info("加载相册来源失败：" + ex.GetType().Name); }
     }
 
     private async Task LoginRefreshLoopAsync()
@@ -900,8 +933,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                         item.Notify();
                         NotifyStateChanged();
                         await WaitIfPausedAsync(ct);
+                        await WaitForStartSlotAsync(ct);
                         var url = await _api.ResolveDownloadUrlAsync(model, task.ModeType, task.DeviceId, ct);
-                        await WaitIfPausedAsync(ct);
                         if (!_aria2.IsRunning) await StartAria2Async();
                         task.Gid = await _aria2.AddUriAsync(url, task.OutFileName, task.Dir, ct);
                     }
@@ -1008,18 +1041,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 {
                     var detail = ex is DownloadAttemptException de ? de.LogDetail : ex.GetType().Name;
                     Logger.Info("下载尝试失败（第 " + (attempt + 1) + " 次）：" + detail);
-                    // 媒体直链返回 401/403 时，旧逻辑会反复用同一份缓存签名重试；这里强制续期并重新签名。
+                    // 媒体直链即使刚签名也返回 403，说明是服务端限流；整队冷却，不逐任务连续刷新和重试。
                     if (ex is DownloadAttemptException dx && dx.HttpStatus is 401 or 403)
                     {
-                        try
-                        {
-                            await _api.RefreshDownloadAuthAsync(ct);
-                            Logger.Info("下载签名已刷新");
-                        }
-                        catch (Exception rex) when (rex is not OperationCanceledException)
-                        {
-                            Logger.Info("刷新下载签名失败：" + rex.GetType().Name);
-                        }
+                        task.ErrorMessage = dx.Message;
+                        task.State = DownloadState.Paused;
+                        item.State = DownloadState.Paused;
+                        await StopAndCleanupAsync(task);
+                        await HandleRateLimitAsync(ct);
+                        attempt--;
+                        continue;
                     }
                     task.ErrorMessage = DescribeError(ex);
                     await StopAndCleanupAsync(task);
@@ -1122,6 +1153,91 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    /// <summary>服务端媒体接口开始批量返回 403 时，整个队列进入冷却；冷却时间逐次加倍，成功后复位。</summary>
+    private async Task HandleRateLimitAsync(CancellationToken ct)
+    {
+        int cooldownSeconds;
+        bool refreshAuth = false;
+        lock (_rateGate)
+        {
+            var now = DateTime.UtcNow;
+            if (_cooldownUntilUtc <= now)
+            {
+                _throttleStrikes = Math.Min(_throttleStrikes + 1, 5);
+                cooldownSeconds = _throttleStrikes switch { 1 => 60, 2 => 120, 3 => 240, 4 => 480, _ => 600 };
+                _cooldownUntilUtc = now.AddSeconds(cooldownSeconds);
+                refreshAuth = true;
+            }
+            else
+            {
+                cooldownSeconds = Math.Max(1, (int)Math.Ceiling((_cooldownUntilUtc - now).TotalSeconds));
+            }
+        }
+        if (refreshAuth)
+        {
+            StatusMessage = $"服务端下载限流（HTTP 403），已暂停队列 {cooldownSeconds} 秒，之后自动继续…";
+            Logger.Info($"服务端下载限流：暂停队列 {cooldownSeconds} 秒");
+            try
+            {
+                await _api.RefreshDownloadAuthAsync(ct);
+                Logger.Info("限流冷却前已刷新下载签名");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Logger.Info("刷新下载签名失败：" + ex.GetType().Name);
+            }
+        }
+        await WaitForCooldownAsync(ct);
+    }
+
+    private async Task WaitForCooldownAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            TimeSpan remaining;
+            lock (_rateGate) remaining = _cooldownUntilUtc - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero) return;
+            if (remaining > TimeSpan.FromSeconds(1)) remaining = TimeSpan.FromSeconds(1);
+            await Task.Delay(remaining, ct);
+        }
+    }
+
+    /// <summary>限制新下载的启动速率，避免短时间大量请求触发媒体服务器的批量 403。</summary>
+    private async Task WaitForStartSlotAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            await WaitForCooldownAsync(ct);
+            TimeSpan wait;
+            lock (_rateGate)
+            {
+                var now = DateTime.UtcNow;
+                if (_cooldownUntilUtc > now) continue;
+                var slot = _nextStartUtc > now ? _nextStartUtc : now;
+                _nextStartUtc = slot + DownloadStartInterval;
+                wait = slot - now;
+            }
+            if (wait > TimeSpan.Zero) await Task.Delay(wait, ct);
+            lock (_rateGate)
+            {
+                if (_cooldownUntilUtc > DateTime.UtcNow) continue;
+            }
+            return;
+        }
+    }
+
+    private void NoteDownloadSuccess()
+    {
+        bool cleared;
+        lock (_rateGate)
+        {
+            cleared = _throttleStrikes > 0 || _cooldownUntilUtc != DateTime.MinValue;
+            _throttleStrikes = 0;
+            _cooldownUntilUtc = DateTime.MinValue;
+        }
+        if (cleared) StatusMessage = "服务端限流已解除，继续下载。";
+    }
+
     private async Task StopAndCleanupAsync(DownloadTaskViewModel task)
     {
         try
@@ -1170,6 +1286,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private void MarkCompleted(DownloadTaskViewModel task, string path)
     {
+        NoteDownloadSuccess();
         task.Progress = 1;
         task.State = DownloadState.Completed;
         task.Speed = 0;

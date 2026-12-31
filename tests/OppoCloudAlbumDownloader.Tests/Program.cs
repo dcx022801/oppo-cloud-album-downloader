@@ -287,6 +287,28 @@ internal static class Program
             }
         });
 
+        Test("启动清理可跳过 Completed 的全量磁盘复查", () =>
+        {
+            var dir = NewTestDir();
+            Environment.SetEnvironmentVariable("OPPO_CLOUD_DATA_DIR", dir);
+            try
+            {
+                var idx = new IndexStore();
+                idx.SetDeferred(new DownloadRecord { GlobalUniqId = "c1", FileName = "a.jpg", FileSize = 10, FinalPath = Path.Combine(dir, "missing", "a.jpg"), Status = "Completed" });
+                idx.SetDeferred(new DownloadRecord { GlobalUniqId = "f1", FileName = "b.jpg", FileSize = 10, FinalPath = Path.Combine(dir, "missing", "b.jpg"), Status = "Interrupted" });
+                idx.Save();
+                var changed = IndexMaintenance.CleanupIncomplete(idx, verifyCompleted: false);
+                Equal(1, changed, "只应处理未完成记录");
+                Equal("Completed", idx.Get("c1")?.Status, "跳过复查时 Completed 状态不应改写");
+                Equal("Interrupted", idx.Get("f1")?.Status, "未完成记录仍应清理");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("OPPO_CLOUD_DATA_DIR", null);
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
         Console.WriteLine($"\n总计：通过 {_passed}，失败 {_failed}");
         return _failed == 0 ? 0 : 1;
     }

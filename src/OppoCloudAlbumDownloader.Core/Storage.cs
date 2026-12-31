@@ -132,7 +132,8 @@ public sealed class IndexStore
 public static class IndexMaintenance
 {
     /// <summary>清理上次会话的未完成记录，并把确认完整的文件改回 Completed。只在最后写盘一次。</summary>
-    public static int CleanupIncomplete(IndexStore index)
+    /// <param name="verifyCompleted">是否逐条检查 Completed 的磁盘文件。启动为提速可关闭，条目加载时仍会按需复核。</param>
+    public static int CleanupIncomplete(IndexStore index, bool verifyCompleted = true)
     {
         int changed = 0;
         foreach (var rec in index.All.ToList())
@@ -141,6 +142,7 @@ public static class IndexMaintenance
             {
                 if (rec.Status == "Completed")
                 {
+                    if (!verifyCompleted) continue;
                     if (!PathService.IsCompleteOnDisk(rec.FinalPath, rec.FileSize))
                     {
                         rec.Status = "Interrupted";

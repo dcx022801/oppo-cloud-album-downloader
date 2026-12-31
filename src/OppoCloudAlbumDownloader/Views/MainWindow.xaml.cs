@@ -71,6 +71,8 @@ public partial class MainWindow : Window
         _suppressSource = false;
         if (_vm.Sources.Count > 0)
         {
+            // 相册目录在后台并行加载，不阻塞时间线内容先显示。
+            _ = _vm.LoadAlbumSourcesAsync();
             try { await _vm.SwitchSourceAsync(_vm.Sources[0]); }
             catch (Exception ex) { HandleError(ex); }
         }
